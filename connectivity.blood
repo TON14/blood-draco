@@ -1,0 +1,1736 @@
+namespace draco
+
+// Pure-Blood Draco v2.2 triangular mesh connectivity decoder & traversers.
+// Matches google/draco 1.5.7 (caps: [], zero FFI, zero unsafe).
+
+// Edgebreaker topology bit patterns (mesh_edgebreaker_shared.h).
+const TOPOLOGY_C: u32 = 0u32
+const TOPOLOGY_S: u32 = 1u32
+const TOPOLOGY_L: u32 = 3u32
+const TOPOLOGY_R: u32 = 5u32
+const TOPOLOGY_E: u32 = 7u32
+
+const RIGHT_FACE_EDGE: u8 = 1u8
+
+const VALENCE_MIN: i64 = 2
+const VALENCE_MAX: i64 = 7
+const NUM_VALENCE_CONTEXTS: u64 = 6
+
+pub struct TraversalOrder {
+    pub entry_to_corner: Vec<u32>
+    pub entry_to_vert: Vec<u32>
+    pub vert_to_entry: Vec<u32>
+}
+
+@derive(Copy)
+priv struct SplitEvent {
+    source_sym: u32
+    split_sym: u32
+    source_edge: u8
+}
+
+priv struct ValenceState {
+    min_valence: i64
+    max_valence: i64
+    active_context: i32
+    last_symbol: u32
+    vertex_valences: Vec<i64>
+    context_symbols: Vec<Vec<u32>>
+    context_counters: Vec<u32>
+}
+
+// --- Base CornerTable helpers ---
+
+pub fn ct_next(c: u32) -> u32 {
+    if c == INVALID_INDEX {
+        return INVALID_INDEX
+    }
+    if c % 3u32 == 2u32 {
+        c - 2u32
+    } else if c >= INVALID_INDEX - 1u32 {
+        INVALID_INDEX
+    } else {
+        c + 1u32
+    }
+}
+
+pub fn ct_prev(c: u32) -> u32 {
+    if c == INVALID_INDEX {
+        return INVALID_INDEX
+    }
+    if c % 3u32 == 0u32 {
+        if c > INVALID_INDEX - 2u32 {
+            INVALID_INDEX
+        } else {
+            c + 2u32
+        }
+    } else {
+        c - 1u32
+    }
+}
+
+pub fn ct_face(c: u32) -> u32 {
+    if c == INVALID_INDEX {
+        INVALID_INDEX
+    } else {
+        c / 3u32
+    }
+}
+
+pub fn ct_opp(ct: CornerTable, c: u32) -> u32 {
+    if c == INVALID_INDEX || c.to_u64() >= ct.opposite_corners.len() {
+        INVALID_INDEX
+    } else {
+        ct.opposite_corners[c.to_u64()]
+    }
+}
+
+pub fn ct_vertex(ct: CornerTable, c: u32) -> u32 {
+    if c == INVALID_INDEX || c.to_u64() >= ct.corner_to_vertex.len() {
+        INVALID_INDEX
+    } else {
+        ct.corner_to_vertex[c.to_u64()]
+    }
+}
+
+pub fn ct_swing_left(ct: CornerTable, c: u32) -> u32 {
+    ct_next(ct_opp(ct, ct_next(c)))
+}
+
+pub fn ct_swing_right(ct: CornerTable, c: u32) -> u32 {
+    ct_prev(ct_opp(ct, ct_prev(c)))
+}
+
+pub fn ct_leftmost(ct: CornerTable, v: u32) -> u32 {
+    if v == INVALID_INDEX || v.to_u64() >= ct.vertex_corners.len() {
+        INVALID_INDEX
+    } else {
+        ct.vertex_corners[v.to_u64()]
+    }
+}
+
+pub fn ct_is_on_boundary(ct: CornerTable, v: u32) -> bool {
+    let corner = ct_leftmost(ct, v)
+    if corner == INVALID_INDEX {
+        true
+    } else {
+        ct_swing_left(ct, corner) == INVALID_INDEX
+    }
+}
+
+priv fn ct_get_left(ct: CornerTable, c: u32) -> u32 {
+    ct_opp(ct, ct_prev(c))
+}
+
+priv fn ct_get_right(ct: CornerTable, c: u32) -> u32 {
+    ct_opp(ct, ct_next(c))
+}
+
+priv fn ct_set_opposite_pair(mut ct: CornerTable, c0: u32, c1: u32) {
+    ct.opposite_corners[c0.to_u64()] = c1
+    ct.opposite_corners[c1.to_u64()] = c0
+}
+
+priv fn ct_add_new_vertex(mut ct: CornerTable) -> u32 {
+    let vid = ct.vertex_corners.len().to_u32()
+    ct.vertex_corners.push(INVALID_INDEX)
+    ct.num_vertices = ct.vertex_corners.len().to_u32()
+    vid
+}
+
+priv fn empty_corner_table() -> CornerTable {
+    CornerTable {
+        num_faces: 0u32,
+        num_vertices: 0u32,
+        corner_to_vertex: Vec.new<u32>(),
+        opposite_corners: Vec.new<u32>(),
+        vertex_corners: Vec.new<u32>(),
+    }
+}
+
+// --- Attribute CornerTable (seam-split) helpers ---
+
+pub fn act_opp(ct: CornerTable, act: AttrCornerTable, c: u32) -> u32 {
+    if c == INVALID_INDEX || c.to_u64() >= act.is_edge_on_seam.len() {
+        return INVALID_INDEX
+    }
+    if act.is_edge_on_seam[c.to_u64()] != 0u8 {
+        return INVALID_INDEX
+    }
+    ct_opp(ct, c)
+}
+
+pub fn act_vertex(ct: CornerTable, act: AttrCornerTable, c: u32) -> u32 {
+    let _ = ct
+    if c == INVALID_INDEX || c.to_u64() >= act.corner_to_vertex.len() {
+        INVALID_INDEX
+    } else {
+        act.corner_to_vertex[c.to_u64()]
+    }
+}
+
+pub fn act_swing_left(ct: CornerTable, act: AttrCornerTable, c: u32) -> u32 {
+    ct_next(act_opp(ct, act, ct_next(c)))
+}
+
+pub fn act_swing_right(ct: CornerTable, act: AttrCornerTable, c: u32) -> u32 {
+    ct_prev(act_opp(ct, act, ct_prev(c)))
+}
+
+pub fn act_leftmost(ct: CornerTable, act: AttrCornerTable, v: u32) -> u32 {
+    let _ = ct
+    if v == INVALID_INDEX || v.to_u64() >= act.vertex_corners.len() {
+        INVALID_INDEX
+    } else {
+        act.vertex_corners[v.to_u64()]
+    }
+}
+
+priv fn act_get_left(ct: CornerTable, act: AttrCornerTable, c: u32) -> u32 {
+    act_opp(ct, act, ct_prev(c))
+}
+
+priv fn act_get_right(ct: CornerTable, act: AttrCornerTable, c: u32) -> u32 {
+    act_opp(ct, act, ct_next(c))
+}
+
+priv fn act_is_on_boundary(ct: CornerTable, act: AttrCornerTable, v: u32) -> bool {
+    let corner = act_leftmost(ct, act, v)
+    if corner == INVALID_INDEX {
+        true
+    } else {
+        act_swing_left(ct, act, corner) == INVALID_INDEX
+    }
+}
+
+priv fn act_is_corner_on_seam(ct: CornerTable, act: AttrCornerTable, c: u32) -> bool {
+    let v = ct_vertex(ct, c)
+    if v == INVALID_INDEX || v.to_u64() >= act.is_vertex_on_seam.len() {
+        false
+    } else {
+        act.is_vertex_on_seam[v.to_u64()] != 0u8
+    }
+}
+
+priv fn pop_u32(mut v: Vec<u32>) -> u32 fails { Error } {
+    if v.is_empty() {
+        fail Error.new("unexpected empty stack in connectivity decoder")
+    }
+    let last = v.len() - 1
+    let val = v[last]
+    v.truncate(last)
+    val
+}
+
+// --- Connectivity decoder entry point ---
+
+pub fn decode_connectivity_budgeted(
+    data: [u8],
+    mut b: Buf,
+    hdr: Header,
+    limits: Limits,
+    mut budget: WorkingBudget,
+) -> DecodedConnectivity fails { Error } {
+    if hdr.major != 2u8 || hdr.minor != 2u8 {
+        fail Error.new("unsupported draco bitstream version (expected 2.2)")
+    }
+    if hdr.encoder_type != ENC_TYPE_TRIANGULAR_MESH {
+        fail Error.new("unsupported draco encoder type (expected triangular mesh)")
+    }
+    match hdr.encoder_method {
+        ENC_METHOD_SEQUENTIAL => decode_sequential_connectivity(data, mut b, limits, mut budget)?,
+        ENC_METHOD_EDGEBREAKER => decode_edgebreaker_connectivity(data, mut b, limits, mut budget)?,
+        _ => fail Error.new("unsupported draco encoder method"),
+    }
+}
+
+pub fn decode_connectivity(data: [u8], mut b: Buf, hdr: Header, limits: Limits) -> DecodedConnectivity fails { Error } {
+    let budget = WorkingBudget.new(limits.max_output_bytes)
+    decode_connectivity_budgeted(data, mut b, hdr, limits, mut budget)?
+}
+
+// --- Sequential connectivity (mesh_sequential_decoder.cc, v2.2) ---
+
+priv fn decode_sequential_connectivity(
+    data: [u8],
+    mut b: Buf,
+    limits: Limits,
+    mut budget: WorkingBudget,
+) -> DecodedConnectivity fails { Error } {
+    let num_faces = decode_varint_u32(data, mut b)?
+    let num_points = decode_varint_u32(data, mut b)?
+    if num_faces > limits.max_faces {
+        fail Error.new("sequential num_faces exceeds limit")
+    }
+    if num_points > limits.max_points {
+        fail Error.new("sequential num_points exceeds limit")
+    }
+    if num_faces > INVALID_INDEX / 3u32 {
+        fail Error.new("sequential num_faces overflows corner index")
+    }
+    let idx_bytes = match checked_mul_u64(num_faces.to_u64(), 12u64) {
+        .Some(v) => v,
+        .None => fail Error.new("sequential index buffer size overflow"),
+    }
+    if idx_bytes > limits.max_output_bytes {
+        fail Error.new("sequential: working memory limit exceeded for indices")
+    }
+    let method = buf_read_u8(data, mut b)?
+    let num_indices_u64 = num_faces.to_u64() * 3
+    let indices = Vec.new<u32>()
+    if method == 0u8 {
+        if num_indices_u64 > limits.max_symbols {
+            fail Error.new("sequential compressed symbols exceed limit")
+        }
+        let encoded = decode_symbols_budgeted(data, mut b, num_indices_u64, 1u32, limits, mut budget)?
+        if encoded.len() != num_indices_u64 {
+            fail Error.new("sequential compressed index count mismatch")
+        }
+        budget_charge(mut budget, idx_bytes, "sequential indices")?
+        indices = Vec.with_capacity<u32>(num_indices_u64)
+        let last_index: i32 = 0
+        for i in 0..num_indices_u64 {
+            let encoded_val = encoded[i]
+            let diff_u32 = encoded_val >> 1
+            if diff_u32 > i32.MAX.to_u32() {
+                fail Error.new("sequential index delta overflow")
+            }
+            let diff = diff_u32.to_i32()
+            let next_index: i32 = 0
+            if (encoded_val & 1u32) != 0u32 {
+                if diff > last_index {
+                    fail Error.new("sequential negative index underflow")
+                }
+                next_index = last_index - diff
+            } else {
+                if diff > i32.MAX - last_index {
+                    fail Error.new("sequential index overflow")
+                }
+                next_index = last_index + diff
+            }
+            let idx_u32 = next_index.to_u32()
+            if idx_u32 >= num_points {
+                fail Error.new("sequential index out of range")
+            }
+            indices.push(idx_u32)
+            last_index = next_index
+        }
+        budget_release(mut budget, idx_bytes)
+    } else {
+        let remaining = if b.pos <= data.len() { data.len() - b.pos } else { 0u64 }
+        let bytes_per_idx: u64 = if num_points < 256u32 {
+            1u64
+        } else if num_points < 65536u32 {
+            2u64
+        } else if num_points < 2097152u32 {
+            1u64
+        } else {
+            4u64
+        }
+        if num_indices_u64 > remaining / bytes_per_idx {
+            fail Error.new("sequential face indices exceed remaining buffer")
+        }
+        budget_charge(mut budget, idx_bytes, "sequential indices")?
+        indices = Vec.with_capacity<u32>(num_indices_u64)
+        // Exact mesh_sequential_decoder.cc byte-width selection for v2.2.
+        if num_points < 256u32 {
+            for _ in 0..num_indices_u64 {
+                let val = buf_read_u8(data, mut b)?.to_u32()
+                if val >= num_points {
+                    fail Error.new("sequential u8 index out of range")
+                }
+                indices.push(val)
+            }
+        } else if num_points < 65536u32 {
+            for _ in 0..num_indices_u64 {
+                let val = buf_read_u16_le(data, mut b)?.to_u32()
+                if val >= num_points {
+                    fail Error.new("sequential u16 index out of range")
+                }
+                indices.push(val)
+            }
+        } else if num_points < 2097152u32 {
+            for _ in 0..num_indices_u64 {
+                let val = decode_varint_u32(data, mut b)?
+                if val >= num_points {
+                    fail Error.new("sequential varint index out of range")
+                }
+                indices.push(val)
+            }
+        } else {
+            for _ in 0..num_indices_u64 {
+                let val = buf_read_u32_le(data, mut b)?
+                if val >= num_points {
+                    fail Error.new("sequential u32 index out of range")
+                }
+                indices.push(val)
+            }
+        }
+    }
+    DecodedConnectivity {
+        num_faces,
+        num_points,
+        is_sequential: true,
+        indices,
+        corner_table: empty_corner_table(),
+        attr_tables: Vec.new<AttrCornerTable>(),
+        point_to_corner: Vec.new<u32>(),
+        corner_to_point: Vec.new<u32>(),
+        num_attr_data: 0u32,
+    }
+}
+
+// --- Edgebreaker topology split events (v2.2, no hole events) ---
+
+priv fn decode_topology_splits(
+    data: [u8],
+    mut b: Buf,
+    num_faces: u32,
+    mut budget: WorkingBudget,
+) -> Vec<SplitEvent> fails { Error } {
+    let num_splits = decode_varint_u32(data, mut b)?
+    let splits = Vec.new<SplitEvent>()
+    if num_splits == 0u32 {
+        return splits
+    }
+    if num_splits > num_faces {
+        fail Error.new("topology split count exceeds num_faces")
+    }
+    budget_charge_mul(mut budget, num_splits.to_u64(), 12u64, "edgebreaker topology splits")?
+    let last_source: u32 = 0u32
+    for _ in 0..num_splits {
+        let delta_src = decode_varint_u32(data, mut b)?
+        let src_u64 = last_source.to_u64() + delta_src.to_u64()
+        if src_u64 >= INVALID_INDEX.to_u64() {
+            fail Error.new("topology split source symbol id overflow")
+        }
+        let src = src_u64.to_u32()
+        let delta_split = decode_varint_u32(data, mut b)?
+        if delta_split > src {
+            fail Error.new("topology split delta exceeds source symbol id")
+        }
+        let spl = src - delta_split
+        last_source = src
+        splits.push(SplitEvent { source_sym: src, split_sym: spl, source_edge: 0u8 })
+    }
+    let edge_r = rbr_start(data, mut b, false)?
+    for i in 0..num_splits {
+        let edge_bit = rbr_get_lsb32(data, mut edge_r, 1u32)?
+        let ev = splits[i.to_u64()]
+        splits[i.to_u64()] = SplitEvent {
+            source_sym: ev.source_sym,
+            split_sym: ev.split_sym,
+            source_edge: (edge_bit & 1u32).to_u8(),
+        }
+    }
+    let used_bytes = if edge_r.bit_pos == 0 {
+        0u64
+    } else {
+        ((edge_r.bit_pos - 1) >> 3) + 1
+    }
+    b.pos = edge_r.start_byte + used_bytes
+    splits
+}
+
+// --- Valence traversal decoder helpers (v2.2, 6 contexts 2..7) ---
+
+priv fn valence_start(
+    data: [u8],
+    mut b: Buf,
+    num_faces: u32,
+    max_verts: u64,
+    limits: Limits,
+    mut budget: WorkingBudget,
+) -> (ValenceState, u64) fails { Error } {
+    let context_symbols = Vec.with_capacity<Vec<u32>>(NUM_VALENCE_CONTEXTS)
+    let context_counters = Vec.with_capacity<u32>(NUM_VALENCE_CONTEXTS)
+    let total_syms: u64 = 0
+    for _ in 0..NUM_VALENCE_CONTEXTS {
+        let count = decode_varint_u32(data, mut b)?
+        if count > num_faces {
+            fail Error.new("valence context symbol count exceeds num_faces")
+        }
+        if count > 0u32 {
+            total_syms = total_syms + count.to_u64()
+            if total_syms > limits.max_symbols {
+                fail Error.new("valence context symbols exceed limit")
+            }
+            let syms = decode_symbols_budgeted(data, mut b, count.to_u64(), 1u32, limits, mut budget)?
+            if syms.len() != count.to_u64() {
+                fail Error.new("valence context symbol length mismatch")
+            }
+            context_symbols.push(syms)
+            context_counters.push(count)
+        } else {
+            context_symbols.push(Vec.new<u32>())
+            context_counters.push(0u32)
+        }
+    }
+    let val_verts_bytes = match checked_mul_u64(max_verts, 8u64) {
+        .Some(v) => v,
+        .None => fail Error.new("edgebreaker vertex_valences: working memory limit exceeded (overflow)"),
+    }
+    budget_charge(mut budget, val_verts_bytes, "edgebreaker vertex_valences")?
+    let st = ValenceState {
+        min_valence: VALENCE_MIN,
+        max_valence: VALENCE_MAX,
+        active_context: -1,
+        last_symbol: TOPOLOGY_E,
+        vertex_valences: Vec.filled<i64>(max_verts, 0),
+        context_symbols,
+        context_counters,
+    }
+    (st, total_syms * 4u64 + val_verts_bytes)
+}
+
+priv fn valence_decode_symbol(mut st: ValenceState) -> u32 fails { Error } {
+    if st.active_context == -1 {
+        st.last_symbol = TOPOLOGY_E
+        return TOPOLOGY_E
+    }
+    let ctx = st.active_context.to_u64()
+    if ctx >= st.context_counters.len() {
+        fail Error.new("valence active context out of range")
+    }
+    let cnt = st.context_counters[ctx]
+    if cnt == 0u32 {
+        fail Error.new("valence context symbol stream exhausted")
+    }
+    let next_cnt = cnt - 1u32
+    st.context_counters[ctx] = next_cnt
+    let sym_id = st.context_symbols[ctx][next_cnt.to_u64()]
+    let sym = match sym_id {
+        0u32 => TOPOLOGY_C,
+        1u32 => TOPOLOGY_S,
+        2u32 => TOPOLOGY_L,
+        3u32 => TOPOLOGY_R,
+        4u32 => TOPOLOGY_E,
+        _ => fail Error.new("invalid edgebreaker valence symbol id"),
+    }
+    st.last_symbol = sym
+    sym
+}
+
+priv fn valence_merge_vertices(mut st: ValenceState, dest: u32, src: u32) fails { Error } {
+    if dest.to_u64() >= st.vertex_valences.len() || src.to_u64() >= st.vertex_valences.len() {
+        fail Error.new("valence merge vertex out of range")
+    }
+    st.vertex_valences[dest.to_u64()] = st.vertex_valences[dest.to_u64()] + st.vertex_valences[src.to_u64()]
+}
+
+priv fn valence_new_active_corner(ct: CornerTable, mut st: ValenceState, corner: u32) fails { Error } {
+    let next_c = ct_next(corner)
+    let prev_c = ct_prev(corner)
+    let v_cur = ct_vertex(ct, corner)
+    let v_next = ct_vertex(ct, next_c)
+    let v_prev = ct_vertex(ct, prev_c)
+    if v_cur == INVALID_INDEX || v_next == INVALID_INDEX || v_prev == INVALID_INDEX {
+        fail Error.new("valence update encountered invalid vertex")
+    }
+    let cur_u = v_cur.to_u64()
+    let next_u = v_next.to_u64()
+    let prev_u = v_prev.to_u64()
+    if cur_u >= st.vertex_valences.len() || next_u >= st.vertex_valences.len() || prev_u >= st.vertex_valences.len() {
+        fail Error.new("valence update vertex out of range")
+    }
+    match st.last_symbol {
+        TOPOLOGY_C | TOPOLOGY_S => {
+            st.vertex_valences[next_u] = st.vertex_valences[next_u] + 1
+            st.vertex_valences[prev_u] = st.vertex_valences[prev_u] + 1
+        },
+        TOPOLOGY_R => {
+            st.vertex_valences[cur_u] = st.vertex_valences[cur_u] + 1
+            st.vertex_valences[next_u] = st.vertex_valences[next_u] + 1
+            st.vertex_valences[prev_u] = st.vertex_valences[prev_u] + 2
+        },
+        TOPOLOGY_L => {
+            st.vertex_valences[cur_u] = st.vertex_valences[cur_u] + 1
+            st.vertex_valences[next_u] = st.vertex_valences[next_u] + 2
+            st.vertex_valences[prev_u] = st.vertex_valences[prev_u] + 1
+        },
+        TOPOLOGY_E => {
+            st.vertex_valences[cur_u] = st.vertex_valences[cur_u] + 2
+            st.vertex_valences[next_u] = st.vertex_valences[next_u] + 2
+            st.vertex_valences[prev_u] = st.vertex_valences[prev_u] + 2
+        },
+        _ => {},
+    }
+    let active_valence = st.vertex_valences[next_u]
+    let clamped = if active_valence < st.min_valence {
+        st.min_valence
+    } else if active_valence > st.max_valence {
+        st.max_valence
+    } else {
+        active_valence
+    }
+    st.active_context = (clamped - st.min_valence).to_i32()
+}
+
+// --- Edgebreaker connectivity (mesh_edgebreaker_decoder_impl.cc, v2.2) ---
+
+priv fn swap_compact_isolated_vertices(
+    mut ct: CornerTable,
+    mut is_vert_hole: Vec<u8>,
+    invalid_vertices: Vec<u32>,
+    num_corners: u64,
+    mut budget: WorkingBudget,
+) -> u32 fails { Error } {
+    if invalid_vertices.is_empty() {
+        return ct.num_vertices
+    }
+    let orig_num_verts = ct.num_vertices
+    let orig_nv64 = orig_num_verts.to_u64()
+    budget_charge_mul(mut budget, orig_nv64, 8u64, "edgebreaker compaction remap")?
+    let slot_orig = Vec.with_capacity<u32>(orig_nv64)
+    for v in 0..orig_num_verts {
+        slot_orig.push(v)
+    }
+
+    let num_vertices = orig_num_verts
+    for invalid_vert in invalid_vertices {
+        while num_vertices > 0u32 && ct_leftmost(ct, num_vertices - 1u32) == INVALID_INDEX {
+            num_vertices = num_vertices - 1u32
+            slot_orig[num_vertices.to_u64()] = INVALID_INDEX
+        }
+        if num_vertices == 0u32 {
+            break
+        }
+        let src_vert = num_vertices - 1u32
+        if src_vert < invalid_vert {
+            continue
+        }
+        if ct_leftmost(ct, invalid_vert) != INVALID_INDEX {
+            fail Error.new("isolated vertex unexpectedly linked during compaction")
+        }
+        let orig = slot_orig[src_vert.to_u64()]
+        slot_orig[invalid_vert.to_u64()] = orig
+        slot_orig[src_vert.to_u64()] = INVALID_INDEX
+        ct.vertex_corners[invalid_vert.to_u64()] = ct.vertex_corners[src_vert.to_u64()]
+        ct.vertex_corners[src_vert.to_u64()] = INVALID_INDEX
+        is_vert_hole[invalid_vert.to_u64()] = is_vert_hole[src_vert.to_u64()]
+        is_vert_hole[src_vert.to_u64()] = 0u8
+        num_vertices = num_vertices - 1u32
+    }
+
+    let remap = Vec.filled<u32>(orig_nv64, INVALID_INDEX)
+    for slot in 0..num_vertices {
+        let orig = slot_orig[slot.to_u64()]
+        if orig != INVALID_INDEX {
+            remap[orig.to_u64()] = slot
+        }
+    }
+    for c in 0..num_corners {
+        let old_v = ct.corner_to_vertex[c]
+        if old_v == INVALID_INDEX {
+            continue
+        }
+        if old_v.to_u64() >= remap.len() {
+            fail Error.new("corrupt vertex corner mapping during compaction")
+        }
+        let new_v = remap[old_v.to_u64()]
+        if new_v == INVALID_INDEX {
+            fail Error.new("isolated vertex still referenced by corner during compaction")
+        }
+        ct.corner_to_vertex[c] = new_v
+    }
+    budget_release(mut budget, orig_nv64 * 8u64)
+    num_vertices
+}
+
+priv fn build_attr_corner_table(
+    ct: CornerTable,
+    seam_corners: Vec<u32>,
+    num_corners: u64,
+    max_points: u32,
+    mut budget: WorkingBudget,
+) -> AttrCornerTable fails { Error } {
+    let fixed_bytes = match checked_mul_u64(num_corners, 5u64) {
+        .Some(v) => v,
+        .None => fail Error.new("attribute corner table: working memory limit exceeded (overflow)"),
+    }
+    budget_charge(mut budget, fixed_bytes, "attribute corner table")?
+    budget_charge(mut budget, ct.vertex_corners.len(), "attribute corner table vertex flags")?
+    let is_edge_on_seam = Vec.filled<u8>(num_corners, 0u8)
+    let is_vertex_on_seam = Vec.filled<u8>(ct.vertex_corners.len(), 0u8)
+    let corner_to_vertex = Vec.filled<u32>(num_corners, INVALID_INDEX)
+    let no_interior_seams = true
+
+    for sc in seam_corners {
+        if sc.to_u64() >= num_corners {
+            fail Error.new("attribute seam corner out of range")
+        }
+        is_edge_on_seam[sc.to_u64()] = 1u8
+        let vn = ct_vertex(ct, ct_next(sc))
+        let vp = ct_vertex(ct, ct_prev(sc))
+        if vn == INVALID_INDEX || vp == INVALID_INDEX {
+            fail Error.new("attribute seam corner references invalid vertex")
+        }
+        is_vertex_on_seam[vn.to_u64()] = 1u8
+        is_vertex_on_seam[vp.to_u64()] = 1u8
+        let opp = ct_opp(ct, sc)
+        if opp != INVALID_INDEX {
+            no_interior_seams = false
+            is_edge_on_seam[opp.to_u64()] = 1u8
+            let ovn = ct_vertex(ct, ct_next(opp))
+            let ovp = ct_vertex(ct, ct_prev(opp))
+            if ovn == INVALID_INDEX || ovp == INVALID_INDEX {
+                fail Error.new("attribute seam opposite corner references invalid vertex")
+            }
+            is_vertex_on_seam[ovn.to_u64()] = 1u8
+            is_vertex_on_seam[ovp.to_u64()] = 1u8
+        }
+    }
+
+    let act = AttrCornerTable {
+        no_interior_seams,
+        is_edge_on_seam,
+        is_vertex_on_seam,
+        corner_to_vertex,
+        vertex_corners: Vec.new<u32>(),
+        num_vertices: 0u32,
+    }
+
+    let num_new_vertices: u32 = 0u32
+    for v in 0..ct.num_vertices {
+        let c = ct_leftmost(ct, v)
+        if c == INVALID_INDEX {
+            continue
+        }
+        if num_new_vertices >= max_points || num_new_vertices >= INVALID_INDEX {
+            fail Error.new("attribute vertex count exceeds max_points limit")
+        }
+        let first_vert_id = num_new_vertices
+        num_new_vertices = num_new_vertices + 1u32
+        let first_c = c
+        if act.is_vertex_on_seam[v.to_u64()] != 0u8 {
+            let act_c = act_swing_left(ct, act, first_c)
+            let steps: u64 = 0
+            while act_c != INVALID_INDEX {
+                if steps > num_corners {
+                    fail Error.new("cycle detected while scanning attribute seam left")
+                }
+                steps = steps + 1
+                first_c = act_c
+                act_c = act_swing_left(ct, act, act_c)
+                if act_c == c {
+                    fail Error.new("closed ring detected on vertex marked as seam")
+                }
+            }
+        }
+        if budget.used > budget.limit || budget.limit - budget.used < 4u64 {
+            fail Error.new("attribute corner table vertex_corners: working memory limit exceeded")
+        }
+        budget.used = budget.used + 4u64
+        act.corner_to_vertex[first_c.to_u64()] = first_vert_id
+        act.vertex_corners.push(first_c)
+        let cur_c = ct_swing_right(ct, first_c)
+        let steps_r: u64 = 0
+        while cur_c != INVALID_INDEX && cur_c != first_c {
+            if steps_r > num_corners {
+                fail Error.new("cycle detected while recomputing attribute vertices")
+            }
+            steps_r = steps_r + 1
+            let edge_c = ct_next(cur_c)
+            if edge_c != INVALID_INDEX && edge_c.to_u64() < act.is_edge_on_seam.len() && act.is_edge_on_seam[edge_c.to_u64()] != 0u8 {
+                if num_new_vertices >= max_points || num_new_vertices >= INVALID_INDEX {
+                    fail Error.new("attribute vertex count exceeds max_points limit")
+                }
+                first_vert_id = num_new_vertices
+                num_new_vertices = num_new_vertices + 1u32
+                if budget.used > budget.limit || budget.limit - budget.used < 4u64 {
+                    fail Error.new("attribute corner table vertex_corners: working memory limit exceeded")
+                }
+                budget.used = budget.used + 4u64
+                act.vertex_corners.push(cur_c)
+            }
+            act.corner_to_vertex[cur_c.to_u64()] = first_vert_id
+            cur_c = ct_swing_right(ct, cur_c)
+        }
+    }
+    act.num_vertices = num_new_vertices
+    act
+}
+
+priv fn decode_edgebreaker_connectivity(
+    data: [u8],
+    mut b: Buf,
+    limits: Limits,
+    mut budget: WorkingBudget,
+) -> DecodedConnectivity fails { Error } {
+    let traversal_type = buf_read_u8(data, mut b)?
+    if traversal_type != TRAV_STANDARD && traversal_type != TRAV_VALENCE {
+        fail Error.new("unsupported edgebreaker traversal type")
+    }
+    let num_encoded_vertices = decode_varint_u32(data, mut b)?
+    let num_faces = decode_varint_u32(data, mut b)?
+    if num_faces > limits.max_faces {
+        fail Error.new("edgebreaker num_faces exceeds limit")
+    }
+    if num_faces > INVALID_INDEX / 3u32 {
+        fail Error.new("edgebreaker num_faces overflows corner index")
+    }
+    let idx_bytes = match checked_mul_u64(num_faces.to_u64(), 12u64) {
+        .Some(v) => v,
+        .None => fail Error.new("edgebreaker index buffer size overflow"),
+    }
+    if idx_bytes > limits.max_output_bytes {
+        fail Error.new("edgebreaker: working memory limit exceeded for indices")
+    }
+    let num_corners_u64 = num_faces.to_u64() * 3
+    if num_encoded_vertices.to_u64() > num_corners_u64 {
+        fail Error.new("edgebreaker num_encoded_vertices exceeds 3 * num_faces")
+    }
+    let min_num_face_edges = num_corners_u64 / 2
+    if num_encoded_vertices == 0u32 {
+        if min_num_face_edges > 0 {
+            fail Error.new("edgebreaker has faces with zero vertices")
+        }
+    } else {
+        let nv64 = num_encoded_vertices.to_u64()
+        if checked_mul_u64(nv64, nv64 - 1) is .Some(prod) {
+            if prod / 2 < min_num_face_edges {
+                fail Error.new("impossible manifold vertex and face counts")
+            }
+        }
+    }
+
+    let num_attribute_data = buf_read_u8(data, mut b)?
+    if num_attribute_data.to_u32() > limits.max_attributes {
+        fail Error.new("edgebreaker num_attribute_data exceeds limit")
+    }
+    let num_encoded_symbols = decode_varint_u32(data, mut b)?
+    if num_encoded_symbols.to_u64() > limits.max_symbols {
+        fail Error.new("edgebreaker num_encoded_symbols exceeds limit")
+    }
+    if num_faces < num_encoded_symbols {
+        fail Error.new("edgebreaker num_faces less than num_encoded_symbols")
+    }
+    let max_encoded_faces = num_encoded_symbols.to_u64() + (num_encoded_symbols.to_u64() / 3)
+    if num_faces.to_u64() > max_encoded_faces {
+        fail Error.new("edgebreaker num_faces exceeds max implied by symbols")
+    }
+    let num_encoded_split_symbols = decode_varint_u32(data, mut b)?
+    if num_encoded_split_symbols > num_encoded_symbols {
+        fail Error.new("edgebreaker split symbols exceed encoded symbols")
+    }
+    let max_verts_u64 = num_encoded_vertices.to_u64() + num_encoded_split_symbols.to_u64()
+    if max_verts_u64 > limits.max_points.to_u64() || max_verts_u64 >= INVALID_INDEX.to_u64() {
+        fail Error.new("edgebreaker vertex allocation exceeds limit")
+    }
+
+    // Parse split events and traversal streams before allocating CornerTable so truncated/DoS
+    // headers fail with zero large allocations.
+    let splits = decode_topology_splits(data, mut b, num_faces, mut budget)?
+    let splits_bytes = splits.len() * 12u64
+
+    let sym_r = RawBitReader { bit_pos: 0, end_byte: 0, start_byte: 0 }
+    if traversal_type == TRAV_STANDARD {
+        sym_r = rbr_start(data, mut b, true)?
+        let min_sym_bytes = (num_encoded_symbols.to_u64() + 7u64) / 8u64
+        if sym_r.end_byte - sym_r.start_byte < min_sym_bytes {
+            fail Error.new("edgebreaker standard symbol stream shorter than minimum for num_encoded_symbols")
+        }
+        rbr_finish(sym_r, mut b)
+    }
+
+    let start_face_dec = rans_bit_start(data, mut b)?
+    let attr_seam_decs = Vec.with_capacity<RansBitDecoder>(num_attribute_data.to_u64())
+    for _ in 0..num_attribute_data {
+        attr_seam_decs.push(rans_bit_start(data, mut b)?)
+    }
+
+    let val_state = ValenceState {
+        min_valence: VALENCE_MIN,
+        max_valence: VALENCE_MAX,
+        active_context: -1,
+        last_symbol: TOPOLOGY_E,
+        vertex_valences: Vec.new<i64>(),
+        context_symbols: Vec.new<Vec<u32>>(),
+        context_counters: Vec.new<u32>(),
+    }
+    let val_budget_bytes: u64 = 0u64
+    if traversal_type == TRAV_VALENCE {
+        let vs = valence_start(data, mut b, num_faces, max_verts_u64, limits, mut budget)?
+        val_state = move vs.0
+        val_budget_bytes = vs.1
+    }
+
+    let ct_c2v_bytes = num_corners_u64 * 4u64
+    let ct_opp_bytes = num_corners_u64 * 4u64
+    let ct_vc_bytes = max_verts_u64 * 4u64
+    let hole_bytes = max_verts_u64
+    budget_charge(mut budget, ct_c2v_bytes, "edgebreaker corner_to_vertex")?
+    budget_charge(mut budget, ct_opp_bytes, "edgebreaker opposite_corners")?
+    budget_charge(mut budget, ct_vc_bytes, "edgebreaker vertex_corners")?
+    budget_charge(mut budget, hole_bytes, "edgebreaker is_vert_hole")?
+    let ct = CornerTable {
+        num_faces,
+        num_vertices: 0u32,
+        corner_to_vertex: Vec.filled<u32>(num_corners_u64, INVALID_INDEX),
+        opposite_corners: Vec.filled<u32>(num_corners_u64, INVALID_INDEX),
+        vertex_corners: Vec.with_capacity<u32>(max_verts_u64),
+    }
+    let is_vert_hole = Vec.filled<u8>(max_verts_u64, 1u8)
+
+    // Spirale Reversi DecodeConnectivity.
+    let active_stack = Vec.new<u32>()
+    let split_active = Map.new<u32, u32>()
+    let splits_inserted: u64 = 0u64
+    let splits_consumed: u64 = 0u64
+    let invalid_vertices = Vec.new<u32>()
+    let remove_invalid_vertices = num_attribute_data == 0u8
+    let num_faces_built: u32 = 0u32
+
+    for symbol_id in 0..num_encoded_symbols {
+        if num_faces_built >= num_faces {
+            fail Error.new("edgebreaker decoded more faces than declared")
+        }
+        let face = num_faces_built
+        num_faces_built = num_faces_built + 1u32
+        let corner = face * 3u32
+        let check_topology_split = false
+
+        let symbol = if traversal_type == TRAV_STANDARD {
+            let s0 = rbr_get_lsb32(data, mut sym_r, 1u32)?
+            if s0 == TOPOLOGY_C {
+                TOPOLOGY_C
+            } else {
+                let suffix = rbr_get_lsb32(data, mut sym_r, 2u32)?
+                s0 | (suffix << 1)
+            }
+        } else {
+            valence_decode_symbol(mut val_state)?
+        }
+
+        if symbol == TOPOLOGY_C {
+            if active_stack.is_empty() {
+                fail Error.new("edgebreaker C with empty active stack")
+            }
+            let corner_a = active_stack[active_stack.len() - 1]
+            let vertex_x = ct_vertex(ct, ct_next(corner_a))
+            if vertex_x == INVALID_INDEX {
+                fail Error.new("edgebreaker C invalid vertex_x")
+            }
+            let lm_x = ct_leftmost(ct, vertex_x)
+            if lm_x == INVALID_INDEX {
+                fail Error.new("edgebreaker C invalid leftmost corner")
+            }
+            let corner_b = ct_next(lm_x)
+            if corner_b == INVALID_INDEX || corner_a == corner_b {
+                fail Error.new("edgebreaker C invalid corner_b")
+            }
+            if ct_opp(ct, corner_a) != INVALID_INDEX || ct_opp(ct, corner_b) != INVALID_INDEX {
+                fail Error.new("edgebreaker C corner already linked")
+            }
+            ct_set_opposite_pair(mut ct, corner_a, corner + 1u32)
+            ct_set_opposite_pair(mut ct, corner_b, corner + 2u32)
+            let vert_a_prev = ct_vertex(ct, ct_prev(corner_a))
+            let vert_b_next = ct_vertex(ct, ct_next(corner_b))
+            if vert_a_prev == INVALID_INDEX || vert_b_next == INVALID_INDEX {
+                fail Error.new("edgebreaker C invalid adjacent vertex")
+            }
+            if vertex_x == vert_a_prev || vertex_x == vert_b_next {
+                fail Error.new("edgebreaker C degenerate face")
+            }
+            ct.corner_to_vertex[corner.to_u64()] = vertex_x
+            ct.corner_to_vertex[(corner + 1u32).to_u64()] = vert_b_next
+            ct.corner_to_vertex[(corner + 2u32).to_u64()] = vert_a_prev
+            ct.vertex_corners[vert_a_prev.to_u64()] = corner + 2u32
+            is_vert_hole[vertex_x.to_u64()] = 0u8
+            active_stack[active_stack.len() - 1] = corner
+        } else if symbol == TOPOLOGY_R || symbol == TOPOLOGY_L {
+            if active_stack.is_empty() {
+                fail Error.new("edgebreaker L/R with empty active stack")
+            }
+            let corner_a = active_stack[active_stack.len() - 1]
+            if ct_opp(ct, corner_a) != INVALID_INDEX {
+                fail Error.new("edgebreaker L/R corner already linked")
+            }
+            let opp_corner: u32 = 0u32
+            let corner_l: u32 = 0u32
+            let corner_r: u32 = 0u32
+            if symbol == TOPOLOGY_R {
+                opp_corner = corner + 2u32
+                corner_l = corner + 1u32
+                corner_r = corner
+            } else {
+                opp_corner = corner + 1u32
+                corner_l = corner
+                corner_r = corner + 2u32
+            }
+            ct_set_opposite_pair(mut ct, opp_corner, corner_a)
+            let new_vert = ct_add_new_vertex(mut ct)
+            if ct.num_vertices.to_u64() > max_verts_u64 {
+                fail Error.new("edgebreaker L/R exceeded vertex bound")
+            }
+            ct.corner_to_vertex[opp_corner.to_u64()] = new_vert
+            ct.vertex_corners[new_vert.to_u64()] = opp_corner
+            let vertex_r = ct_vertex(ct, ct_prev(corner_a))
+            let vertex_l = ct_vertex(ct, ct_next(corner_a))
+            if vertex_r == INVALID_INDEX || vertex_l == INVALID_INDEX {
+                fail Error.new("edgebreaker L/R invalid adjacent vertex")
+            }
+            ct.corner_to_vertex[corner_r.to_u64()] = vertex_r
+            ct.vertex_corners[vertex_r.to_u64()] = corner_r
+            ct.corner_to_vertex[corner_l.to_u64()] = vertex_l
+            active_stack[active_stack.len() - 1] = corner
+            check_topology_split = true
+        } else if symbol == TOPOLOGY_S {
+            let corner_b = pop_u32(mut active_stack)?
+            match split_active.lookup(symbol_id) {
+                .Some(split_corner) => {
+                    active_stack.push(split_corner)
+                    splits_consumed = splits_consumed + 1u64
+                },
+                .None => {},
+            }
+            if active_stack.is_empty() {
+                fail Error.new("edgebreaker S with empty active stack after split lookup")
+            }
+            let corner_a = active_stack[active_stack.len() - 1]
+            if corner_a == corner_b {
+                fail Error.new("edgebreaker S corner_a equals corner_b")
+            }
+            if ct_opp(ct, corner_a) != INVALID_INDEX || ct_opp(ct, corner_b) != INVALID_INDEX {
+                fail Error.new("edgebreaker S corner already linked")
+            }
+            ct_set_opposite_pair(mut ct, corner_a, corner + 2u32)
+            ct_set_opposite_pair(mut ct, corner_b, corner + 1u32)
+            let vertex_p = ct_vertex(ct, ct_prev(corner_a))
+            let vert_a_next = ct_vertex(ct, ct_next(corner_a))
+            let vert_b_prev = ct_vertex(ct, ct_prev(corner_b))
+            if vertex_p == INVALID_INDEX || vert_a_next == INVALID_INDEX || vert_b_prev == INVALID_INDEX {
+                fail Error.new("edgebreaker S invalid vertex")
+            }
+            ct.corner_to_vertex[corner.to_u64()] = vertex_p
+            ct.corner_to_vertex[(corner + 1u32).to_u64()] = vert_a_next
+            ct.corner_to_vertex[(corner + 2u32).to_u64()] = vert_b_prev
+            ct.vertex_corners[vert_b_prev.to_u64()] = corner + 2u32
+            let corner_n = ct_next(corner_b)
+            let vertex_n = ct_vertex(ct, corner_n)
+            if vertex_n == INVALID_INDEX || vertex_n == vertex_p {
+                fail Error.new("edgebreaker S invalid or self-merged vertex_n")
+            }
+            if traversal_type == TRAV_VALENCE {
+                valence_merge_vertices(mut val_state, vertex_p, vertex_n)?
+            }
+            ct.vertex_corners[vertex_p.to_u64()] = ct_leftmost(ct, vertex_n)
+            let first_corner = corner_n
+            let cur_n = corner_n
+            let steps_s: u64 = 0
+            while cur_n != INVALID_INDEX {
+                if steps_s > num_corners_u64 {
+                    fail Error.new("cycle detected during edgebreaker S vertex merge")
+                }
+                steps_s = steps_s + 1
+                ct.corner_to_vertex[cur_n.to_u64()] = vertex_p
+                cur_n = ct_swing_left(ct, cur_n)
+                if cur_n == first_corner {
+                    fail Error.new("unexpected closed ring during edgebreaker S merge")
+                }
+            }
+            ct.vertex_corners[vertex_n.to_u64()] = INVALID_INDEX
+            if remove_invalid_vertices {
+                invalid_vertices.push(vertex_n)
+            }
+            active_stack[active_stack.len() - 1] = corner
+        } else if symbol == TOPOLOGY_E {
+            let v0 = ct_add_new_vertex(mut ct)
+            let v1 = ct_add_new_vertex(mut ct)
+            let v2 = ct_add_new_vertex(mut ct)
+            if ct.num_vertices.to_u64() > max_verts_u64 {
+                fail Error.new("edgebreaker E exceeded vertex bound")
+            }
+            ct.corner_to_vertex[corner.to_u64()] = v0
+            ct.corner_to_vertex[(corner + 1u32).to_u64()] = v1
+            ct.corner_to_vertex[(corner + 2u32).to_u64()] = v2
+            ct.vertex_corners[v0.to_u64()] = corner
+            ct.vertex_corners[v1.to_u64()] = corner + 1u32
+            ct.vertex_corners[v2.to_u64()] = corner + 2u32
+            active_stack.push(corner)
+            check_topology_split = true
+        } else {
+            fail Error.new("invalid edgebreaker topology symbol")
+        }
+
+        if traversal_type == TRAV_VALENCE {
+            valence_new_active_corner(ct, mut val_state, active_stack[active_stack.len() - 1])?
+        }
+
+        if check_topology_split {
+            let encoder_symbol_id = num_encoded_symbols - symbol_id - 1u32
+            while !splits.is_empty() {
+                let ev = splits[splits.len() - 1]
+                if ev.source_sym > encoder_symbol_id {
+                    fail Error.new("missed topology split event")
+                }
+                if ev.source_sym != encoder_symbol_id {
+                    break
+                }
+                splits.truncate(splits.len() - 1)
+                if ev.split_sym >= num_encoded_symbols {
+                    fail Error.new("topology split target symbol out of range")
+                }
+                let act_top = active_stack[active_stack.len() - 1]
+                let new_act = if ev.source_edge == RIGHT_FACE_EDGE {
+                    ct_next(act_top)
+                } else {
+                    ct_prev(act_top)
+                }
+                let dec_split_sym = num_encoded_symbols - ev.split_sym - 1u32
+                match split_active.lookup(dec_split_sym) {
+                    .Some(_) => fail Error.new("duplicate topology split target symbol"),
+                    .None => {},
+                }
+                split_active.insert(dec_split_sym, new_act)
+                splits_inserted = splits_inserted + 1u64
+            }
+        }
+    }
+
+    if !splits.is_empty() {
+        fail Error.new("edgebreaker unconsumed topology split events remaining")
+    }
+    if splits_consumed != splits_inserted {
+        fail Error.new("edgebreaker unconsumed active topology splits remaining")
+    }
+    budget_release(mut budget, splits_bytes)
+    if val_budget_bytes > 0u64 {
+        val_state.vertex_valences = Vec.new<i64>()
+        val_state.context_symbols = Vec.new<Vec<u32>>()
+        val_state.context_counters = Vec.new<u32>()
+        budget_release(mut budget, val_budget_bytes)
+    }
+
+    if ct.num_vertices.to_u64() > max_verts_u64 {
+        fail Error.new("edgebreaker decoded vertex count exceeded bound")
+    }
+
+    // Decode start face configurations for all remaining active edges.
+    while !active_stack.is_empty() {
+        let corner_a = pop_u32(mut active_stack)?
+        let interior_face = rans_bit_next(data, mut start_face_dec)? != 0u32
+        if interior_face {
+            if num_faces_built >= num_faces {
+                fail Error.new("edgebreaker start face exceeds num_faces")
+            }
+            let vert_n = ct_vertex(ct, ct_next(corner_a))
+            if vert_n == INVALID_INDEX {
+                fail Error.new("edgebreaker start face invalid vert_n")
+            }
+            let lm_n = ct_leftmost(ct, vert_n)
+            if lm_n == INVALID_INDEX {
+                fail Error.new("edgebreaker start face invalid leftmost n")
+            }
+            let corner_b = ct_next(lm_n)
+            let vert_x = ct_vertex(ct, ct_next(corner_b))
+            if vert_x == INVALID_INDEX {
+                fail Error.new("edgebreaker start face invalid vert_x")
+            }
+            let lm_x = ct_leftmost(ct, vert_x)
+            if lm_x == INVALID_INDEX {
+                fail Error.new("edgebreaker start face invalid leftmost x")
+            }
+            let corner_c = ct_next(lm_x)
+            if corner_a == corner_b || corner_a == corner_c || corner_b == corner_c {
+                fail Error.new("edgebreaker start face duplicate corners")
+            }
+            if ct_opp(ct, corner_a) != INVALID_INDEX
+                || ct_opp(ct, corner_b) != INVALID_INDEX
+                || ct_opp(ct, corner_c) != INVALID_INDEX {
+                fail Error.new("edgebreaker start face corner already linked")
+            }
+            let vert_p = ct_vertex(ct, ct_next(corner_c))
+            if vert_p == INVALID_INDEX {
+                fail Error.new("edgebreaker start face invalid vert_p")
+            }
+            let new_corner = num_faces_built * 3u32
+            num_faces_built = num_faces_built + 1u32
+            ct_set_opposite_pair(mut ct, new_corner, corner_a)
+            ct_set_opposite_pair(mut ct, new_corner + 1u32, corner_b)
+            ct_set_opposite_pair(mut ct, new_corner + 2u32, corner_c)
+            ct.corner_to_vertex[new_corner.to_u64()] = vert_x
+            ct.corner_to_vertex[(new_corner + 1u32).to_u64()] = vert_p
+            ct.corner_to_vertex[(new_corner + 2u32).to_u64()] = vert_n
+            is_vert_hole[vert_x.to_u64()] = 0u8
+            is_vert_hole[vert_p.to_u64()] = 0u8
+            is_vert_hole[vert_n.to_u64()] = 0u8
+        }
+    }
+
+    if num_faces_built != num_faces {
+        fail Error.new("edgebreaker decoded face count mismatch")
+    }
+
+    let num_connectivity_verts = if remove_invalid_vertices {
+        swap_compact_isolated_vertices(mut ct, mut is_vert_hole, invalid_vertices, num_corners_u64, mut budget)?
+    } else {
+        ct.num_vertices
+    }
+
+    // Decode attribute seam edges for each non-position attribute connectivity table.
+    let attr_tables = Vec.with_capacity<AttrCornerTable>(num_attribute_data.to_u64())
+    if num_attribute_data > 0u8 {
+        let seam_lists = Vec.with_capacity<Vec<u32>>(num_attribute_data.to_u64())
+        for _ in 0..num_attribute_data {
+            seam_lists.push(Vec.new<u32>())
+        }
+        for f in 0..num_faces {
+            let c0 = f * 3u32
+            let c1 = ct_next(c0)
+            let c2 = ct_prev(c0)
+            let face_corners: [u32; 3] = [c0, c1, c2]
+            for k in 0..3 {
+                let cc = face_corners[k]
+                let opp = ct_opp(ct, cc)
+                if opp == INVALID_INDEX {
+                    for i in 0..num_attribute_data.to_u64() {
+                        if budget.used > budget.limit || budget.limit - budget.used < 4u64 {
+                            fail Error.new("edgebreaker seam_lists: working memory limit exceeded")
+                        }
+                        budget.used = budget.used + 4u64
+                        seam_lists[i].push(cc)
+                    }
+                    continue
+                }
+                if ct_face(opp) < f {
+                    continue
+                }
+                for i in 0..num_attribute_data.to_u64() {
+                    let dec = attr_seam_decs[i]
+                    let seam_bit = rans_bit_next(data, mut dec)?
+                    attr_seam_decs[i] = dec
+                    if seam_bit != 0u32 {
+                        if budget.used > budget.limit || budget.limit - budget.used < 4u64 {
+                            fail Error.new("edgebreaker seam_lists: working memory limit exceeded")
+                        }
+                        budget.used = budget.used + 4u64
+                        seam_lists[i].push(cc)
+                    }
+                }
+            }
+        }
+        for sl in move seam_lists {
+            let sl_bytes = sl.len() * 4u64
+            let act = build_attr_corner_table(ct, sl, num_corners_u64, limits.max_points, mut budget)?
+            budget_release(mut budget, sl_bytes)
+            attr_tables.push(move act)
+        }
+    }
+
+    // AssignPointsToCorners.
+    if num_attribute_data == 0u8 {
+        if num_connectivity_verts > limits.max_points {
+            fail Error.new("edgebreaker num_points exceeds limit")
+        }
+        budget_charge(mut budget, idx_bytes, "edgebreaker indices")?
+        budget_charge(mut budget, idx_bytes, "edgebreaker corner_to_point")?
+        budget_charge_mul(mut budget, num_connectivity_verts.to_u64(), 4u64, "edgebreaker point_to_corner")?
+        let indices = Vec.with_capacity<u32>(num_corners_u64)
+        let corner_to_point = Vec.with_capacity<u32>(num_corners_u64)
+        let point_to_corner = Vec.filled<u32>(num_connectivity_verts.to_u64(), INVALID_INDEX)
+        for c in 0..num_corners_u64 {
+            let v = ct.corner_to_vertex[c]
+            if v == INVALID_INDEX || v >= num_connectivity_verts {
+                fail Error.new("edgebreaker corner references invalid compacted vertex")
+            }
+            indices.push(v)
+            corner_to_point.push(v)
+            if point_to_corner[v.to_u64()] == INVALID_INDEX {
+                point_to_corner[v.to_u64()] = c.to_u32()
+            }
+        }
+        budget_release(mut budget, hole_bytes)
+        return DecodedConnectivity {
+            num_faces,
+            num_points: num_connectivity_verts,
+            is_sequential: false,
+            indices,
+            corner_table: ct,
+            attr_tables,
+            point_to_corner,
+            corner_to_point,
+            num_attr_data: 0u32,
+        }
+    }
+
+    budget_charge(mut budget, idx_bytes, "edgebreaker corner_to_point")?
+    let point_to_corner = Vec.new<u32>()
+    let corner_to_point = Vec.filled<u32>(num_corners_u64, INVALID_INDEX)
+    let n_att = num_attribute_data.to_u64()
+    for v in 0..ct.num_vertices {
+        let c0 = ct_leftmost(ct, v)
+        if c0 == INVALID_INDEX {
+            continue
+        }
+        let dedup_first = c0
+        if is_vert_hole[v.to_u64()] == 0u8 {
+            for i in 0..n_att {
+                if !act_is_corner_on_seam(ct, attr_tables[i], c0) {
+                    continue
+                }
+                let vid = act_vertex(ct, attr_tables[i], c0)
+                let act_c = ct_swing_right(ct, c0)
+                let seam_found = false
+                let steps_f: u64 = 0
+                while act_c != c0 {
+                    if act_c == INVALID_INDEX {
+                        fail Error.new("broken corner ring on interior vertex")
+                    }
+                    if steps_f > num_corners_u64 {
+                        fail Error.new("cycle detected finding first attribute seam")
+                    }
+                    steps_f = steps_f + 1
+                    if act_vertex(ct, attr_tables[i], act_c) != vid {
+                        dedup_first = act_c
+                        seam_found = true
+                        break
+                    }
+                    act_c = ct_swing_right(ct, act_c)
+                }
+                if seam_found {
+                    break
+                }
+            }
+        }
+        if point_to_corner.len() >= limits.max_points.to_u64() || point_to_corner.len() >= INVALID_INDEX.to_u64() {
+            fail Error.new("edgebreaker deduplicated point count exceeds limit")
+        }
+        if budget.used > budget.limit || budget.limit - budget.used < 4u64 {
+            fail Error.new("edgebreaker point_to_corner: working memory limit exceeded")
+        }
+        budget.used = budget.used + 4u64
+        let first_pt = point_to_corner.len().to_u32()
+        corner_to_point[dedup_first.to_u64()] = first_pt
+        point_to_corner.push(dedup_first)
+        let prev_c = dedup_first
+        let cur_c = ct_swing_right(ct, dedup_first)
+        let steps_d: u64 = 0
+        while cur_c != INVALID_INDEX && cur_c != dedup_first {
+            if steps_d > num_corners_u64 {
+                fail Error.new("cycle detected assigning points to corners")
+            }
+            steps_d = steps_d + 1
+            let is_seam = for i in 0..n_att {
+                if act_vertex(ct, attr_tables[i], cur_c) != act_vertex(ct, attr_tables[i], prev_c) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if is_seam {
+                if point_to_corner.len() >= limits.max_points.to_u64() || point_to_corner.len() >= INVALID_INDEX.to_u64() {
+                    fail Error.new("edgebreaker deduplicated point count exceeds limit")
+                }
+                if budget.used > budget.limit || budget.limit - budget.used < 4u64 {
+                    fail Error.new("edgebreaker point_to_corner: working memory limit exceeded")
+                }
+                budget.used = budget.used + 4u64
+                let next_pt = point_to_corner.len().to_u32()
+                corner_to_point[cur_c.to_u64()] = next_pt
+                point_to_corner.push(cur_c)
+            } else {
+                corner_to_point[cur_c.to_u64()] = corner_to_point[prev_c.to_u64()]
+            }
+            prev_c = cur_c
+            cur_c = ct_swing_right(ct, cur_c)
+        }
+    }
+
+    budget_charge(mut budget, idx_bytes, "edgebreaker indices")?
+    let indices = Vec.with_capacity<u32>(num_corners_u64)
+    for c in 0..num_corners_u64 {
+        let pt = corner_to_point[c]
+        if pt == INVALID_INDEX {
+            fail Error.new("edgebreaker corner unassigned to any point")
+        }
+        indices.push(pt)
+    }
+    budget_release(mut budget, hole_bytes)
+
+    DecodedConnectivity {
+        num_faces,
+        num_points: point_to_corner.len().to_u32(),
+        is_sequential: false,
+        indices,
+        corner_table: ct,
+        attr_tables,
+        point_to_corner,
+        corner_to_point,
+        num_attr_data: num_attribute_data.to_u32(),
+    }
+}
+
+// --- Attribute traversal sequencers (depth_first_traverser.h & max_prediction_degree_traverser.h) ---
+
+priv fn visit_entry(
+    v: u32,
+    c: u32,
+    mut is_vert_visited: Vec<u8>,
+    mut entry_to_corner: Vec<u32>,
+    mut entry_to_vert: Vec<u32>,
+    mut vert_to_entry: Vec<u32>
+) fails { Error } {
+    if v == INVALID_INDEX || v.to_u64() >= is_vert_visited.len() {
+        fail Error.new("traversal vertex out of range")
+    }
+    if is_vert_visited[v.to_u64()] != 0u8 {
+        return
+    }
+    is_vert_visited[v.to_u64()] = 1u8
+    let entry = entry_to_corner.len().to_u32()
+    entry_to_corner.push(c)
+    entry_to_vert.push(v)
+    vert_to_entry[v.to_u64()] = entry
+}
+
+priv fn depth_first_base(ct: CornerTable) -> TraversalOrder fails { Error } {
+    let num_faces = ct.num_faces
+    let num_verts = ct.num_vertices.to_u64()
+    let is_face_visited = Vec.filled<u8>(num_faces.to_u64(), 0u8)
+    let is_vert_visited = Vec.filled<u8>(num_verts, 0u8)
+    let entry_to_corner = Vec.with_capacity<u32>(num_verts)
+    let entry_to_vert = Vec.with_capacity<u32>(num_verts)
+    let vert_to_entry = Vec.filled<u32>(num_verts, INVALID_INDEX)
+    let stack = Vec.new<u32>()
+
+    for f_seed in 0..num_faces {
+        if is_face_visited[f_seed.to_u64()] != 0u8 {
+            continue
+        }
+        let seed_c = f_seed * 3u32
+        stack.clear()
+        stack.push(seed_c)
+        let next_c = ct_next(seed_c)
+        let prev_c = ct_prev(seed_c)
+        let next_v = ct_vertex(ct, next_c)
+        let prev_v = ct_vertex(ct, prev_c)
+        if next_v == INVALID_INDEX || prev_v == INVALID_INDEX {
+            fail Error.new("depth-first base traversal invalid seed vertex")
+        }
+        visit_entry(next_v, next_c, mut is_vert_visited, mut entry_to_corner, mut entry_to_vert, mut vert_to_entry)?
+        visit_entry(prev_v, prev_c, mut is_vert_visited, mut entry_to_corner, mut entry_to_vert, mut vert_to_entry)?
+
+        while !stack.is_empty() {
+            let cur_c = stack[stack.len() - 1]
+            let cur_f = ct_face(cur_c)
+            if cur_c == INVALID_INDEX || cur_f.to_u64() >= is_face_visited.len() || is_face_visited[cur_f.to_u64()] != 0u8 {
+                stack.truncate(stack.len() - 1)
+                continue
+            }
+            loop {
+                let fid = ct_face(cur_c)
+                if fid == INVALID_INDEX || fid.to_u64() >= is_face_visited.len() {
+                    fail Error.new("depth-first base traversal face out of range")
+                }
+                is_face_visited[fid.to_u64()] = 1u8
+                let v = ct_vertex(ct, cur_c)
+                if v == INVALID_INDEX || v.to_u64() >= is_vert_visited.len() {
+                    fail Error.new("depth-first base traversal vertex out of range")
+                }
+                if is_vert_visited[v.to_u64()] == 0u8 {
+                    let on_boundary = ct_is_on_boundary(ct, v)
+                    visit_entry(v, cur_c, mut is_vert_visited, mut entry_to_corner, mut entry_to_vert, mut vert_to_entry)?
+                    if !on_boundary {
+                        let rc = ct_get_right(ct, cur_c)
+                        if rc == INVALID_INDEX {
+                            fail Error.new("depth-first base interior vertex missing right corner")
+                        }
+                        cur_c = rc
+                        continue
+                    }
+                }
+                let right_c = ct_get_right(ct, cur_c)
+                let left_c = ct_get_left(ct, cur_c)
+                let right_f = ct_face(right_c)
+                let left_f = ct_face(left_c)
+                let right_visited = right_c == INVALID_INDEX || right_f.to_u64() >= is_face_visited.len() || is_face_visited[right_f.to_u64()] != 0u8
+                let left_visited = left_c == INVALID_INDEX || left_f.to_u64() >= is_face_visited.len() || is_face_visited[left_f.to_u64()] != 0u8
+                if right_visited {
+                    if left_visited {
+                        stack.truncate(stack.len() - 1)
+                        break
+                    } else {
+                        cur_c = left_c
+                    }
+                } else {
+                    if left_visited {
+                        cur_c = right_c
+                    } else {
+                        stack[stack.len() - 1] = left_c
+                        stack.push(right_c)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    TraversalOrder { entry_to_corner, entry_to_vert, vert_to_entry }
+}
+
+priv fn depth_first_attr(ct: CornerTable, act: AttrCornerTable) -> TraversalOrder fails { Error } {
+    let num_faces = ct.num_faces
+    let num_verts = act.num_vertices.to_u64()
+    let is_face_visited = Vec.filled<u8>(num_faces.to_u64(), 0u8)
+    let is_vert_visited = Vec.filled<u8>(num_verts, 0u8)
+    let entry_to_corner = Vec.with_capacity<u32>(num_verts)
+    let entry_to_vert = Vec.with_capacity<u32>(num_verts)
+    let vert_to_entry = Vec.filled<u32>(num_verts, INVALID_INDEX)
+    let stack = Vec.new<u32>()
+
+    for f_seed in 0..num_faces {
+        if is_face_visited[f_seed.to_u64()] != 0u8 {
+            continue
+        }
+        let seed_c = f_seed * 3u32
+        stack.clear()
+        stack.push(seed_c)
+        let next_c = ct_next(seed_c)
+        let prev_c = ct_prev(seed_c)
+        let next_v = act_vertex(ct, act, next_c)
+        let prev_v = act_vertex(ct, act, prev_c)
+        if next_v == INVALID_INDEX || prev_v == INVALID_INDEX {
+            fail Error.new("depth-first attr traversal invalid seed vertex")
+        }
+        visit_entry(next_v, next_c, mut is_vert_visited, mut entry_to_corner, mut entry_to_vert, mut vert_to_entry)?
+        visit_entry(prev_v, prev_c, mut is_vert_visited, mut entry_to_corner, mut entry_to_vert, mut vert_to_entry)?
+
+        while !stack.is_empty() {
+            let cur_c = stack[stack.len() - 1]
+            let cur_f = ct_face(cur_c)
+            if cur_c == INVALID_INDEX || cur_f.to_u64() >= is_face_visited.len() || is_face_visited[cur_f.to_u64()] != 0u8 {
+                stack.truncate(stack.len() - 1)
+                continue
+            }
+            loop {
+                let fid = ct_face(cur_c)
+                if fid == INVALID_INDEX || fid.to_u64() >= is_face_visited.len() {
+                    fail Error.new("depth-first attr traversal face out of range")
+                }
+                is_face_visited[fid.to_u64()] = 1u8
+                let v = act_vertex(ct, act, cur_c)
+                if v == INVALID_INDEX || v.to_u64() >= is_vert_visited.len() {
+                    fail Error.new("depth-first attr traversal vertex out of range")
+                }
+                if is_vert_visited[v.to_u64()] == 0u8 {
+                    let on_boundary = act_is_on_boundary(ct, act, v)
+                    visit_entry(v, cur_c, mut is_vert_visited, mut entry_to_corner, mut entry_to_vert, mut vert_to_entry)?
+                    if !on_boundary {
+                        let rc = act_get_right(ct, act, cur_c)
+                        if rc == INVALID_INDEX {
+                            fail Error.new("depth-first attr interior vertex missing right corner")
+                        }
+                        cur_c = rc
+                        continue
+                    }
+                }
+                let right_c = act_get_right(ct, act, cur_c)
+                let left_c = act_get_left(ct, act, cur_c)
+                let right_f = ct_face(right_c)
+                let left_f = ct_face(left_c)
+                let right_visited = right_c == INVALID_INDEX || right_f.to_u64() >= is_face_visited.len() || is_face_visited[right_f.to_u64()] != 0u8
+                let left_visited = left_c == INVALID_INDEX || left_f.to_u64() >= is_face_visited.len() || is_face_visited[left_f.to_u64()] != 0u8
+                if right_visited {
+                    if left_visited {
+                        stack.truncate(stack.len() - 1)
+                        break
+                    } else {
+                        cur_c = left_c
+                    }
+                } else {
+                    if left_visited {
+                        cur_c = right_c
+                    } else {
+                        stack[stack.len() - 1] = left_c
+                        stack.push(right_c)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    TraversalOrder { entry_to_corner, entry_to_vert, vert_to_entry }
+}
+
+priv fn compute_pred_priority(ct: CornerTable, corner_id: u32, is_vert_visited: [u8], mut pred_deg: [u32]) -> u64 fails { Error } {
+    let v_tip = ct_vertex(ct, corner_id)
+    if v_tip == INVALID_INDEX || v_tip.to_u64() >= is_vert_visited.len() {
+        fail Error.new("prediction degree traversal vertex out of range")
+    }
+    if is_vert_visited[v_tip.to_u64()] != 0u8 {
+        return 0
+    }
+    let idx = v_tip.to_u64()
+    let deg = pred_deg[idx]
+    let next_deg = if deg < 2u32 { deg + 1u32 } else { deg }
+    pred_deg[idx] = next_deg
+    if next_deg > 1u32 { 1 } else { 2 }
+}
+
+priv fn pop_next_priority_corner(mut s0: Vec<u32>, mut s1: Vec<u32>, mut s2: Vec<u32>, mut best_priority: u64) -> u32 {
+    if best_priority <= 0 && !s0.is_empty() {
+        let last = s0.len() - 1
+        let c = s0[last]
+        s0.truncate(last)
+        best_priority = 0
+        return c
+    }
+    if best_priority <= 1 && !s1.is_empty() {
+        let last = s1.len() - 1
+        let c = s1[last]
+        s1.truncate(last)
+        best_priority = 1
+        return c
+    }
+    if best_priority <= 2 && !s2.is_empty() {
+        let last = s2.len() - 1
+        let c = s2[last]
+        s2.truncate(last)
+        best_priority = 2
+        return c
+    }
+    INVALID_INDEX
+}
+
+priv fn push_priority_corner(mut s0: Vec<u32>, mut s1: Vec<u32>, mut s2: Vec<u32>, c: u32, prio: u64, mut best_priority: u64) {
+    if prio == 0 {
+        s0.push(c)
+    } else if prio == 1 {
+        s1.push(c)
+    } else {
+        s2.push(c)
+    }
+    if prio < best_priority {
+        best_priority = prio
+    }
+}
+
+priv fn prediction_degree_base(ct: CornerTable) -> TraversalOrder fails { Error } {
+    let num_faces = ct.num_faces
+    let num_verts = ct.num_vertices.to_u64()
+    let is_face_visited = Vec.filled<u8>(num_faces.to_u64(), 0u8)
+    let is_vert_visited = Vec.filled<u8>(num_verts, 0u8)
+    let pred_deg = Vec.filled<u32>(num_verts, 0u32)
+    let entry_to_corner = Vec.with_capacity<u32>(num_verts)
+    let entry_to_vert = Vec.with_capacity<u32>(num_verts)
+    let vert_to_entry = Vec.filled<u32>(num_verts, INVALID_INDEX)
+    if num_verts == 0 {
+        return TraversalOrder { entry_to_corner, entry_to_vert, vert_to_entry }
+    }
+
+    let s0 = Vec.new<u32>()
+    let s1 = Vec.new<u32>()
+    let s2 = Vec.new<u32>()
+
+    for f_seed in 0..num_faces {
+        if is_face_visited[f_seed.to_u64()] != 0u8 {
+            continue
+        }
+        let seed_c = f_seed * 3u32
+        s0.push(seed_c)
+        let best_priority: u64 = 0
+        let next_c = ct_next(seed_c)
+        let prev_c = ct_prev(seed_c)
+        let next_v = ct_vertex(ct, next_c)
+        let prev_v = ct_vertex(ct, prev_c)
+        let tip_v = ct_vertex(ct, seed_c)
+        if next_v == INVALID_INDEX || prev_v == INVALID_INDEX || tip_v == INVALID_INDEX {
+            fail Error.new("prediction degree traversal invalid seed vertex")
+        }
+        visit_entry(next_v, next_c, mut is_vert_visited, mut entry_to_corner, mut entry_to_vert, mut vert_to_entry)?
+        visit_entry(prev_v, prev_c, mut is_vert_visited, mut entry_to_corner, mut entry_to_vert, mut vert_to_entry)?
+        visit_entry(tip_v, seed_c, mut is_vert_visited, mut entry_to_corner, mut entry_to_vert, mut vert_to_entry)?
+
+        loop {
+            let cur_c = pop_next_priority_corner(mut s0, mut s1, mut s2, mut best_priority)
+            if cur_c == INVALID_INDEX {
+                break
+            }
+            let cur_f = ct_face(cur_c)
+            if cur_f == INVALID_INDEX || cur_f.to_u64() >= is_face_visited.len() {
+                fail Error.new("prediction degree traversal face out of range")
+            }
+            if is_face_visited[cur_f.to_u64()] != 0u8 {
+                continue
+            }
+            loop {
+                let fid = ct_face(cur_c)
+                if fid == INVALID_INDEX || fid.to_u64() >= is_face_visited.len() {
+                    fail Error.new("prediction degree traversal face out of range")
+                }
+                is_face_visited[fid.to_u64()] = 1u8
+                let v = ct_vertex(ct, cur_c)
+                if v == INVALID_INDEX || v.to_u64() >= is_vert_visited.len() {
+                    fail Error.new("prediction degree traversal vertex out of range")
+                }
+                if is_vert_visited[v.to_u64()] == 0u8 {
+                    visit_entry(v, cur_c, mut is_vert_visited, mut entry_to_corner, mut entry_to_vert, mut vert_to_entry)?
+                }
+                let right_c = ct_get_right(ct, cur_c)
+                let left_c = ct_get_left(ct, cur_c)
+                let right_f = ct_face(right_c)
+                let left_f = ct_face(left_c)
+                let right_visited = right_c == INVALID_INDEX || right_f.to_u64() >= is_face_visited.len() || is_face_visited[right_f.to_u64()] != 0u8
+                let left_visited = left_c == INVALID_INDEX || left_f.to_u64() >= is_face_visited.len() || is_face_visited[left_f.to_u64()] != 0u8
+
+                // Exact max_prediction_degree_traverser.h order: LEFT checked first, then RIGHT.
+                if !left_visited {
+                    let prio = compute_pred_priority(ct, left_c, is_vert_visited.view_of(), mut pred_deg.items.slice_mut(0, num_verts))?
+                    if right_visited && prio <= best_priority {
+                        cur_c = left_c
+                        continue
+                    } else {
+                        push_priority_corner(mut s0, mut s1, mut s2, left_c, prio, mut best_priority)
+                    }
+                }
+                if !right_visited {
+                    let prio = compute_pred_priority(ct, right_c, is_vert_visited.view_of(), mut pred_deg.items.slice_mut(0, num_verts))?
+                    if prio <= best_priority {
+                        cur_c = right_c
+                        continue
+                    } else {
+                        push_priority_corner(mut s0, mut s1, mut s2, right_c, prio, mut best_priority)
+                    }
+                }
+                break
+            }
+        }
+    }
+    TraversalOrder { entry_to_corner, entry_to_vert, vert_to_entry }
+}
+
+// Per-vertex attribute traversal (MESH_VERTEX_ATTRIBUTE).
+// Per google/draco mesh_edgebreaker_decoder_impl.cc:113-119,173, vertex decoders
+// always traverse the base CornerTable even when att_data_id >= 0.
+pub fn compute_vertex_traversal(conn: DecodedConnectivity, att_data_id: i8, method: u8) -> TraversalOrder fails { Error } {
+    if conn.is_sequential {
+        fail Error.new("vertex traversal requires edgebreaker connectivity")
+    }
+    if att_data_id < -1i8 {
+        fail Error.new("invalid att_data_id for vertex traversal")
+    }
+    if att_data_id >= 0i8 && att_data_id.to_u32() >= conn.num_attr_data {
+        fail Error.new("att_data_id out of range for vertex traversal")
+    }
+    match method {
+        ATT_TRAV_DEPTH_FIRST => depth_first_base(conn.corner_table)?,
+        ATT_TRAV_PREDICTION_DEGREE => prediction_degree_base(conn.corner_table)?,
+        _ => fail Error.new("unsupported vertex traversal method"),
+    }
+}
+
+// Per-corner attribute traversal (MESH_CORNER_ATTRIBUTE).
+// Traverses conn.attr_tables[att_data_id]; entry_to_vert/vert_to_entry use attribute
+// vertex IDs from act.corner_to_vertex[c] (mesh_attribute_indices_encoding_observer.h:57-62).
+pub fn compute_corner_traversal(conn: DecodedConnectivity, att_data_id: i8, method: u8) -> TraversalOrder fails { Error } {
+    if conn.is_sequential {
+        fail Error.new("corner traversal requires edgebreaker connectivity")
+    }
+    if method != ATT_TRAV_DEPTH_FIRST {
+        fail Error.new("unsupported corner traversal method (expected depth-first)")
+    }
+    if att_data_id < 0i8 || att_data_id.to_u64() >= conn.attr_tables.len() {
+        fail Error.new("att_data_id out of range for corner traversal")
+    }
+    depth_first_attr(conn.corner_table, conn.attr_tables[att_data_id.to_u64()])?
+}

@@ -1,0 +1,44 @@
+namespace draco
+
+// Top-level public Draco v2.2 triangular mesh decoder entry points.
+
+pub fn decode_mesh(data: [u8], limits: Limits) -> Mesh fails { Error } {
+    let b = buf_new(0)
+    let hdr = parse_header(data, mut b)?
+    if hdr.encoder_type != ENC_TYPE_TRIANGULAR_MESH {
+        fail Error.new("decode_mesh: unsupported encoder_type ${hdr.encoder_type}")
+    }
+    if (hdr.flags & HEADER_FLAG_METADATA) != 0u16 {
+        fail Error.new("decode_mesh: metadata streams are not supported")
+    }
+    let budget = WorkingBudget.new(limits.max_output_bytes)
+    let conn = decode_connectivity_budgeted(data, mut b, hdr, limits, mut budget)?
+    if conn.num_faces > limits.max_faces {
+        fail Error.new("decode_mesh: num_faces ${conn.num_faces} exceeds limit ${limits.max_faces}")
+    }
+    if conn.num_points > limits.max_points {
+        fail Error.new("decode_mesh: num_points ${conn.num_points} exceeds limit ${limits.max_points}")
+    }
+    let idx_bytes = match checked_mul_u64(conn.indices.len(), 4u64) {
+        .Some(v) => v,
+        .None => fail Error.new("decode_mesh: index buffer size overflow"),
+    }
+    if idx_bytes > limits.max_output_bytes {
+        fail Error.new("decode_mesh: index buffer size ${idx_bytes} exceeds max_output_bytes ${limits.max_output_bytes}")
+    }
+    let attr_limits = Limits {
+        max_output_bytes: limits.max_output_bytes - idx_bytes,
+        ..limits
+    }
+    let attributes = decode_attributes_budgeted(data, mut b, conn, attr_limits, mut budget)?
+    Mesh {
+        num_faces: conn.num_faces,
+        num_points: conn.num_points,
+        indices: conn.indices,
+        attributes,
+    }
+}
+
+pub fn decode_mesh_default(data: [u8]) -> Mesh fails { Error } {
+    decode_mesh(data, Limits.default())?
+}

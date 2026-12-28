@@ -1,0 +1,350 @@
+namespace draco
+
+// Pure-Blood Draco v2.2 rANS bit and symbol entropy decoders.
+// Matches unmodified google/draco@1.5.7 (ans.h, rans_bit_decoder.cc, rans_symbol_decoder.h, symbol_decoding.cc).
+
+priv const ANS_IO_BASE: u64 = 256
+priv const RABS_L_BASE: u32 = 4096
+priv const RABS_PRECISION: u32 = 256
+priv const SYMBOL_CODING_TAGGED: u8 = 0
+priv const SYMBOL_CODING_RAW: u8 = 1
+
+@derive(Copy)
+pub struct RansBitDecoder {
+    start: u64
+    offset: u64
+    state: u32
+    prob_zero: u8
+}
+
+priv fn load_u24_le_checked(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16)
+}
+
+pub fn rans_bit_start(data: [u8], mut b: Buf) -> RansBitDecoder fails { Error } {
+    let prob_zero = buf_read_u8(data, mut b)?
+    if prob_zero == 0 {
+        fail Error.new("invalid rANS bit prob_zero: 0")
+    }
+    let size_in_bytes = decode_varint_u32(data, mut b)?.to_u64()
+    let start = buf_skip(data, mut b, size_in_bytes)?
+    if size_in_bytes < 1 {
+        fail Error.new("rANS bit stream too short")
+    }
+    let tag = data[start + size_in_bytes - 1] >> 6
+    let offset: u64 = 0
+    let state: u32 = 0
+    if tag == 0 {
+        offset = size_in_bytes - 1
+        state = (data[start + offset] & 0x3F).to_u32()
+    } else if tag == 1 {
+        if size_in_bytes < 2 {
+            fail Error.new("rANS bit stream truncated for 2-byte header")
+        }
+        offset = size_in_bytes - 2
+        state = std.bytes.load_u16_le(data, start + offset).to_u32() & 0x3FFF
+    } else if tag == 2 {
+        if size_in_bytes < 3 {
+            fail Error.new("rANS bit stream truncated for 3-byte header")
+        }
+        offset = size_in_bytes - 3
+        state = load_u24_le_checked(data, start + offset) & 0x3FFFFF
+    } else {
+        fail Error.new("invalid rANS bit header tag 3")
+    }
+    state = state + RABS_L_BASE
+    if state.to_u64() >= RABS_L_BASE.to_u64() * ANS_IO_BASE {
+        fail Error.new("rANS bit initial state out of range")
+    }
+    RansBitDecoder { start, offset, state, prob_zero }
+}
+
+pub fn rans_bit_next(data: [u8], mut d: RansBitDecoder) -> u32 fails { Error } {
+    if d.state < RABS_L_BASE && d.offset > 0 {
+        d.offset = d.offset - 1
+        if d.start > data.len() || d.offset >= data.len() - d.start {
+            fail Error.new("rANS bit buffer out of bounds")
+        }
+        d.state = (d.state << 8) + data[d.start + d.offset].to_u32()
+    }
+    if d.state < RABS_L_BASE {
+        fail Error.new("truncated rANS bit stream")
+    }
+    let p = RABS_PRECISION - d.prob_zero.to_u32()
+    let x = d.state
+    let quot = x >> 8
+    let rem = x & 255u32
+    let xn = quot * p
+    if rem < p {
+        d.state = xn + rem
+        1u32
+    } else {
+        d.state = x - xn - p
+        0u32
+    }
+}
+
+// Note: Despite the upstream google/draco method name DecodeLeastSignificantBits32,
+// RAnsBitDecoder::DecodeLeastSignificantBits32 shifts decoded bits in MSB-first
+// (`result = (result << 1) | bit`). This intentionally matches that quirk.
+pub fn rans_bit_get_lsb32(data: [u8], mut d: RansBitDecoder, nbits: u32) -> u32 fails { Error } {
+    if nbits == 0 || nbits > 32 {
+        fail Error.new("rans_bit_get_lsb32: nbits ${nbits} must be in 1..=32")
+    }
+    let result: u32 = 0
+    let rem = nbits
+    while rem > 0 {
+        let bit = rans_bit_next(data, mut d)?
+        result = (result << 1) | bit
+        rem = rem - 1
+    }
+    result
+}
+
+pub fn rans_decode_symbols_raw_budgeted(
+    data: [u8],
+    mut b: Buf,
+    num_values: u64,
+    mbl: u32,
+    limits: Limits,
+    max_alphabet: u64,
+    mut budget: WorkingBudget,
+) -> Vec<u32> fails { Error } {
+    if mbl < 1 || mbl > 18 {
+        fail Error.new("unsupported rANS max_bit_length ${mbl}; expected 1..=18")
+    }
+    if num_values > limits.max_symbols {
+        fail Error.new("rANS requested symbol count ${num_values} exceeds limit ${limits.max_symbols}")
+    }
+    let pb = std.num.clamp((3u32 * mbl) / 2u32, 12u32, 20u32)
+    let rans_precision: u32 = 1u32 << pb
+    let l_base: u32 = rans_precision << 2
+    let mask: u32 = rans_precision - 1u32
+
+    let num_symbols = decode_varint_u32(data, mut b)?.to_u64()
+    if num_symbols > limits.max_symbols {
+        fail Error.new("rANS alphabet size ${num_symbols} exceeds limit ${limits.max_symbols}")
+    }
+    if num_symbols > max_alphabet {
+        fail Error.new("rANS alphabet size ${num_symbols} exceeds cap ${max_alphabet}")
+    }
+    let remaining = if b.pos <= data.len() { data.len() - b.pos } else { 0u64 }
+    if num_symbols / 64 > remaining {
+        fail Error.new("rANS alphabet size ${num_symbols} too large for remaining input")
+    }
+    if num_values > 0 && num_symbols == 0 {
+        fail Error.new("rANS alphabet is empty for non-zero symbol count")
+    }
+
+    let prob_table_bytes = match checked_mul_u64(num_symbols, 8u64) {
+        .Some(v) => v,
+        .None => fail Error.new("rANS probability table: working memory limit exceeded (overflow)"),
+    }
+    let alloc_tables = num_values > 0 && num_symbols > 0
+    if alloc_tables {
+        budget_charge(mut budget, prob_table_bytes, "rANS probability table")?
+    } else if prob_table_bytes > budget.limit || budget.used > budget.limit - prob_table_bytes {
+        fail Error.new("rANS probability table: working memory limit exceeded (need ${prob_table_bytes}, used ${budget.used}, limit ${budget.limit})")
+    }
+    let probs = if alloc_tables { Vec.filled<u32>(num_symbols, 0u32) } else { Vec.new<u32>() }
+    let cums = if alloc_tables { Vec.filled<u32>(num_symbols, 0u32) } else { Vec.new<u32>() }
+    let cum_prob: u32 = 0
+    if num_symbols > 0 {
+        let i: u64 = 0
+        while i < num_symbols {
+            let prob_data = buf_read_u8(data, mut b)?
+            let token = prob_data & 3
+            if token == 3 {
+                let offset = (prob_data >> 2).to_u64()
+                if offset >= num_symbols - i {
+                    fail Error.new("rANS zero-run exceeds alphabet size")
+                }
+                i = i + offset + 1
+            } else {
+                let extra_bytes = token.to_u32()
+                let prob = (prob_data >> 2).to_u32()
+                let k: u32 = 0
+                while k < extra_bytes {
+                    let eb = buf_read_u8(data, mut b)?
+                    prob = prob | (eb.to_u32() << (8u32 * (k + 1u32) - 2u32))
+                    k = k + 1u32
+                }
+                if prob > rans_precision - cum_prob {
+                    fail Error.new("rANS probability sum exceeds precision ${rans_precision}")
+                }
+                if alloc_tables {
+                    probs[i] = prob
+                    cums[i] = cum_prob
+                }
+                cum_prob = cum_prob + prob
+                i = i + 1
+            }
+        }
+        if cum_prob != rans_precision {
+            fail Error.new("rANS probability sum ${cum_prob} does not equal precision ${rans_precision}")
+        }
+    }
+
+    // StartDecoding: read uint64_t bytes_encoded via varint, bounds-check, advance b.pos, init tail state.
+    let bytes_encoded = decode_varint_u64(data, mut b)?
+    let data_start = buf_skip(data, mut b, bytes_encoded)?
+    if bytes_encoded < 1 {
+        fail Error.new("rANS symbol stream too short")
+    }
+    let tag = data[data_start + bytes_encoded - 1] >> 6
+    let offset: u64 = 0
+    let state: u32 = 0
+    if tag == 0 {
+        offset = bytes_encoded - 1
+        state = (data[data_start + offset] & 0x3F).to_u32()
+    } else if tag == 1 {
+        if bytes_encoded < 2 {
+            fail Error.new("rANS symbol stream truncated for 2-byte header")
+        }
+        offset = bytes_encoded - 2
+        state = std.bytes.load_u16_le(data, data_start + offset).to_u32() & 0x3FFF
+    } else if tag == 2 {
+        if bytes_encoded < 3 {
+            fail Error.new("rANS symbol stream truncated for 3-byte header")
+        }
+        offset = bytes_encoded - 3
+        state = load_u24_le_checked(data, data_start + offset) & 0x3FFFFF
+    } else {
+        if bytes_encoded < 4 {
+            fail Error.new("rANS symbol stream truncated for 4-byte header")
+        }
+        offset = bytes_encoded - 4
+        state = std.bytes.load_u32_le(data, data_start + offset) & 0x3FFFFFFF
+    }
+    state = state + l_base
+    if state.to_u64() >= l_base.to_u64() * ANS_IO_BASE {
+        fail Error.new("rANS symbol initial state out of range")
+    }
+
+    if num_values == 0 {
+        return Vec.new<u32>()
+    }
+
+    let lut_bytes = rans_precision.to_u64() * 4u64
+    budget_charge(mut budget, lut_bytes, "rANS lookup table")?
+    let lut = Vec.filled<u32>(rans_precision.to_u64(), 0u32)
+    let si: u64 = 0
+    while si < num_symbols {
+        let p = probs[si]
+        if p > 0 {
+            let start_slot = cums[si].to_u64()
+            let end_slot = start_slot + p.to_u64()
+            let sym_u32 = si.to_u32()
+            let j = start_slot
+            while j < end_slot {
+                lut[j] = sym_u32
+                j = j + 1
+            }
+        }
+        si = si + 1
+    }
+
+    budget_charge_mul(mut budget, num_values, 4u64, "rANS output symbols")?
+    let out = Vec.with_capacity<u32>(num_values)
+    let out_i: u64 = 0
+    while out_i < num_values {
+        while state < l_base && offset > 0 {
+            offset = offset - 1
+            state = (state << 8) + data[data_start + offset].to_u32()
+        }
+        if state < l_base {
+            fail Error.new("truncated rANS symbol stream")
+        }
+        let quo = state >> pb
+        let rem = state & mask
+        let sym = lut[rem.to_u64()]
+        let sym_idx = sym.to_u64()
+        let prob = probs[sym_idx]
+        let cum = cums[sym_idx]
+        state = quo * prob + rem - cum
+        out.push(sym)
+        out_i = out_i + 1
+    }
+    budget_release(mut budget, lut_bytes)
+    budget_release(mut budget, prob_table_bytes)
+    out
+}
+
+pub fn rans_decode_symbols_raw(
+    data: [u8],
+    mut b: Buf,
+    num_values: u64,
+    mbl: u32,
+    limits: Limits,
+) -> Vec<u32> fails { Error } {
+    let budget = WorkingBudget.new(limits.max_output_bytes)
+    rans_decode_symbols_raw_budgeted(data, mut b, num_values, mbl, limits, limits.max_symbols, mut budget)?
+}
+
+pub fn decode_symbols_budgeted(
+    data: [u8],
+    mut b: Buf,
+    num_values: u64,
+    num_components: u32,
+    limits: Limits,
+    mut budget: WorkingBudget,
+) -> Vec<u32> fails { Error } {
+    if num_values > limits.max_symbols {
+        fail Error.new("decode_symbols: count ${num_values} exceeds limit ${limits.max_symbols}")
+    }
+    if num_components == 0 {
+        fail Error.new("decode_symbols: num_components must be > 0")
+    }
+    if num_values == 0 {
+        return Vec.new<u32>()
+    }
+    let scheme = buf_read_u8(data, mut b)?
+    if scheme == SYMBOL_CODING_TAGGED {
+        let nc = num_components.to_u64()
+        if num_values % nc != 0 {
+            fail Error.new("decode_symbols: tagged num_values ${num_values} not divisible by ${nc}")
+        }
+        let num_tags = num_values / nc
+        // Tagged bit-lengths are in 0..=32; cap alphabet size at 64 to prevent zero-run bombs
+        // while keeping bit_length > 32 validation testable.
+        let tags = rans_decode_symbols_raw_budgeted(data, mut b, num_tags, 5u32, limits, 64u64, mut budget)?
+        let r = rbr_start(data, mut b, false)?
+        budget_charge_mul(mut budget, num_values, 4u64, "decode_symbols tagged output")?
+        let out = Vec.with_capacity<u32>(num_values)
+        for t in tags {
+            if t > 32 {
+                fail Error.new("decode_symbols: tagged bit_length ${t} exceeds 32")
+            }
+            let c: u64 = 0
+            while c < nc {
+                out.push(rbr_get_lsb32(data, mut r, t)?)
+                c = c + 1
+            }
+        }
+        budget_release(mut budget, num_tags * 4u64)
+        // Match DecoderBuffer::EndBitDecoding(): advance byte cursor by ceil(bits_decoded / 8).
+        let used_bytes = if r.bit_pos == 0 {
+            0u64
+        } else {
+            ((r.bit_pos - 1) >> 3) + 1
+        }
+        b.pos = r.start_byte + used_bytes
+        out
+    } else if scheme == SYMBOL_CODING_RAW {
+        let mbl = buf_read_u8(data, mut b)?.to_u32()
+        rans_decode_symbols_raw_budgeted(data, mut b, num_values, mbl, limits, limits.max_symbols, mut budget)?
+    } else {
+        fail Error.new("decode_symbols: unsupported scheme ${scheme}")
+    }
+}
+
+pub fn decode_symbols(
+    data: [u8],
+    mut b: Buf,
+    num_values: u64,
+    num_components: u32,
+    limits: Limits,
+) -> Vec<u32> fails { Error } {
+    let budget = WorkingBudget.new(limits.max_output_bytes)
+    decode_symbols_budgeted(data, mut b, num_values, num_components, limits, mut budget)?
+}

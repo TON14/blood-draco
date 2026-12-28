@@ -1,0 +1,1965 @@
+namespace draco
+
+// Pure-Blood Draco v2.2 attribute decoders, prediction schemes, transforms, and
+// per-point output packing (caps: [], zero FFI, zero unsafe).
+
+// --- Wrapping arithmetic & integer/bit helpers ---
+// Blood traps on integer overflow by default; widen or use @overflow(wrap) so
+// Draco's two's-complement unsigned/signed semantics match google/draco 1.5.7
+// without trapping on edge-case or malformed inputs.
+
+@overflow(wrap)
+priv fn wrap_add_i32(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_i32(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_mul_i32(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+@overflow(wrap)
+priv fn wrap_neg_i32(a: i32) -> i32 {
+    -a
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_add_i64(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_i64(a: i64, b: i64) -> i64 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_mul_i64(a: i64, b: i64) -> i64 {
+    a * b
+}
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_u64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_mul_u64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+priv fn i64_to_i32_wrap(v: i64) -> i32 {
+    (v.to_u64() & 0xFFFFFFFFu64).to_u32().to_i32()
+}
+
+priv fn abs_i64_u64(v: i64) -> u64 {
+    if v < 0 {
+        wrap_sub_u64(0u64, v.to_u64())
+    } else {
+        v.to_u64()
+    }
+}
+
+priv fn abs_i64_sat(v: i64) -> i64 {
+    if v == i64.MIN {
+        i64.MAX
+    } else if v < 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+// Matches draco::VectorD<int64_t, 3>::AbsSum() saturation semantics.
+priv fn vec3_abs_sum_i64(x: i64, y: i64, z: i64) -> i64 {
+    let acc: i64 = 0
+    let ax = abs_i64_sat(x)
+    if acc > i64.MAX - ax {
+        return i64.MAX
+    }
+    acc = acc + ax
+    let ay = abs_i64_sat(y)
+    if acc > i64.MAX - ay {
+        return i64.MAX
+    }
+    acc = acc + ay
+    let az = abs_i64_sat(z)
+    if acc > i64.MAX - az {
+        return i64.MAX
+    }
+    acc + az
+}
+
+priv fn abs_i32_i64(v: i32) -> i64 {
+    let x = v.to_i64()
+    if x < 0 { -x } else { x }
+}
+
+priv fn msb_u32(n: u32) -> i32 {
+    loop (x: u32 = n >> 1, msb: i32 = 0) {
+        if x == 0 { break msb }
+        continue(x >> 1, msb + 1)
+    }
+}
+
+// Matches draco::IntSqrt(uint64_t) bit-for-bit.
+@overflow(wrap)
+priv fn int_sqrt_u64(number: u64) -> u64 {
+    if number == 0 {
+        return 0
+    }
+    let init_sr: u64 = loop (act: u64 = number, sr: u64 = 1) {
+        if act < 2 { break sr }
+        continue(act / 4, sr * 2)
+    }
+    loop (sr: u64 = init_sr) {
+        let next_sr: u64 = (sr + number / sr) / 2
+        if next_sr * next_sr > number {
+            continue(next_sr)
+        }
+        break next_sr
+    }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+priv fn read_uncompressed_u32_le(data: [u8], mut b: Buf, num_bytes: u8) -> u32 fails { Error } {
+    if num_bytes == 0 {
+        return 0
+    }
+    let val: u32 = 0
+    let i: u8 = 0
+    while i < num_bytes {
+        let byte = buf_read_u8(data, mut b)?
+        val = val | (byte.to_u32() << (i.to_u32() * 8u32))
+        i = i + 1
+    }
+    val
+}
+
+// --- OctahedronToolBox (exact port of normal_compression_utils.h) ---
+
+@derive(Copy)
+priv struct OctBox {
+    qbits: i32
+    max_q: i32
+    max_val: i32
+    center: i32
+    dequant_scale: f32
+}
+
+priv fn oct_box_new(q: i32) -> OctBox fails { Error } {
+    if q < 2 || q > 30 {
+        fail Error.new("octahedron: invalid quantization bits ${q}")
+    }
+    let max_q: i32 = ((1u32 << q.to_u32()) - 1u32).to_i32()
+    let max_val: i32 = max_q - 1
+    let two: f32 = 2.0
+    let dequant_scale: f32 = two / max_val.to_f32()
+    let center: i32 = max_val / 2
+    OctBox { qbits: q, max_q, max_val, center, dequant_scale }
+}
+
+priv fn oct_box_from_max_q(max_q: i32) -> OctBox fails { Error } {
+    if max_q <= 0 || (max_q % 2) == 0 {
+        fail Error.new("octahedron: invalid max_quantized_value ${max_q}")
+    }
+    let q = msb_u32(max_q.to_u32()) + 1
+    oct_box_new(q)?
+}
+
+priv fn oct_canonicalize_coords(ob: OctBox, s_in: i32, t_in: i32) -> (i32, i32) {
+    let s = s_in
+    let t = t_in
+    let mv = ob.max_val
+    let cv = ob.center
+    if (s == 0 && t == 0) || (s == 0 && t == mv) || (s == mv && t == 0) {
+        s = mv
+        t = mv
+    } else if s == 0 && t > cv {
+        t = cv - (t - cv)
+    } else if s == mv && t < cv {
+        t = cv + (cv - t)
+    } else if t == mv && s < cv {
+        s = cv + (cv - s)
+    } else if t == 0 && s > cv {
+        s = cv - (s - cv)
+    }
+    (s, t)
+}
+
+priv fn oct_int_vec_to_coords(ob: OctBox, v0: i32, v1: i32, v2: i32) -> (i32, i32) {
+    let mv = ob.max_val
+    let cv = ob.center
+    let s: i32 = 0
+    let t: i32 = 0
+    if v0 >= 0 {
+        s = wrap_add_i32(v1, cv)
+        t = wrap_add_i32(v2, cv)
+    } else {
+        let a1 = abs_i32_i64(v1).to_i32()
+        let a2 = abs_i32_i64(v2).to_i32()
+        if v1 < 0 {
+            s = a2
+        } else {
+            s = wrap_sub_i32(mv, a2)
+        }
+        if v2 < 0 {
+            t = a1
+        } else {
+            t = wrap_sub_i32(mv, a1)
+        }
+    }
+    oct_canonicalize_coords(ob, s, t)
+}
+
+priv fn oct_canonicalize_int_vec(ob: OctBox, v0: i32, v1: i32, v2: i32) -> (i32, i32, i32) {
+    let a0 = abs_i32_i64(v0)
+    let a1 = abs_i32_i64(v1)
+    let a2 = abs_i32_i64(v2)
+    let abs_sum = a0 + a1 + a2
+    if abs_sum == 0 {
+        return (ob.center, 0, 0)
+    }
+    let cv64 = ob.center.to_i64()
+    let c0 = ((v0.to_i64() * cv64) / abs_sum).to_i32()
+    let c1 = ((v1.to_i64() * cv64) / abs_sum).to_i32()
+    let mag2 = ob.center - abs_i32_i64(c0).to_i32() - abs_i32_i64(c1).to_i32()
+    let c2 = if v2 >= 0 { mag2 } else { -mag2 }
+    (c0, c1, c2)
+}
+
+priv fn oct_is_in_diamond(ob: OctBox, s: i32, t: i32) -> bool {
+    let st = wrap_add_u64(abs_i64_u64(s.to_i64()), abs_i64_u64(t.to_i64()))
+    st <= ob.center.to_u64()
+}
+
+priv fn oct_invert_diamond(ob: OctBox, s_in: i32, t_in: i32) -> (i32, i32) {
+    let sign_s: i32 = if s_in >= 0 && t_in >= 0 {
+        1
+    } else if s_in <= 0 && t_in <= 0 {
+        -1
+    } else if s_in > 0 {
+        1
+    } else {
+        -1
+    }
+    let sign_t: i32 = if s_in >= 0 && t_in >= 0 {
+        1
+    } else if s_in <= 0 && t_in <= 0 {
+        -1
+    } else if t_in > 0 {
+        1
+    } else {
+        -1
+    }
+    let corner_s: u32 = wrap_mul_i32(sign_s, ob.center).to_u32()
+    let corner_t: u32 = wrap_mul_i32(sign_t, ob.center).to_u32()
+    let us: u32 = wrap_sub_u32(wrap_add_u32(s_in.to_u32(), s_in.to_u32()), corner_s)
+    let ut: u32 = wrap_sub_u32(wrap_add_u32(t_in.to_u32(), t_in.to_u32()), corner_t)
+    if sign_s * sign_t >= 0 {
+        let tmp = us
+        us = wrap_sub_u32(0u32, ut)
+        ut = wrap_sub_u32(0u32, tmp)
+    } else {
+        let tmp = us
+        us = ut
+        ut = tmp
+    }
+    us = wrap_add_u32(us, corner_s)
+    ut = wrap_add_u32(ut, corner_t)
+    let s_out = us.to_i32() / 2
+    let t_out = ut.to_i32() / 2
+    (s_out, t_out)
+}
+
+priv fn oct_mod_max(ob: OctBox, x: i32) -> i32 {
+    if x > ob.center {
+        wrap_sub_i32(x, ob.max_q)
+    } else if x < -ob.center {
+        wrap_add_i32(x, ob.max_q)
+    } else {
+        x
+    }
+}
+
+priv fn oct_coords_to_unit_vec(ob: OctBox, s: i32, t: i32) -> (f32, f32, f32) {
+    let one: f32 = 1.0
+    let zero: f32 = 0.0
+    let y: f32 = s.to_f32() * ob.dequant_scale - one
+    let z: f32 = t.to_f32() * ob.dequant_scale - one
+    let x: f32 = one - std.f32.abs(y) - std.f32.abs(z)
+    let x_offset: f32 = if -x < zero { zero } else { -x }
+    y = y + (if y < zero { x_offset } else { -x_offset })
+    z = z + (if z < zero { x_offset } else { -x_offset })
+    let norm_sq: f32 = x * x + y * y + z * z
+    let eps: f64 = 0.000001
+    if norm_sq.to_f64() < eps {
+        return (zero, zero, zero)
+    }
+    let d: f32 = one / std.f32.sqrt(norm_sq)
+    (x * d, y * d, z * d)
+}
+
+// --- Prediction transforms ---
+
+@derive(Copy)
+priv struct WrapTransform {
+    min_val: i32
+    max_val: i32
+    max_dif: i32
+}
+
+priv fn wrap_xform_decode(data: [u8], mut b: Buf) -> WrapTransform fails { Error } {
+    let min_val = buf_read_i32_le(data, mut b)?
+    let max_val = buf_read_i32_le(data, mut b)?
+    if min_val > max_val {
+        fail Error.new("wrap transform: min_val ${min_val} > max_val ${max_val}")
+    }
+    let dif: i64 = max_val.to_i64() - min_val.to_i64()
+    if dif < 0 || dif >= 2147483647i64 {
+        fail Error.new("wrap transform: range overflow ${dif}")
+    }
+    let max_dif: i32 = (1i64 + dif).to_i32()
+    WrapTransform { min_val, max_val, max_dif }
+}
+
+priv fn wrap_xform_apply_one(wt: WrapTransform, pred: i32, corr: i32) -> i32 {
+    let clamped = if pred > wt.max_val {
+        wt.max_val
+    } else if pred < wt.min_val {
+        wt.min_val
+    } else {
+        pred
+    }
+    let out = wrap_add_i32(clamped, corr)
+    if out > wt.max_val {
+        wrap_sub_i32(out, wt.max_dif)
+    } else if out < wt.min_val {
+        wrap_add_i32(out, wt.max_dif)
+    } else {
+        out
+    }
+}
+
+priv fn oct_canon_xform_decode(data: [u8], mut b: Buf) -> OctBox fails { Error } {
+    let max_q = buf_read_i32_le(data, mut b)?
+    let center_v = buf_read_i32_le(data, mut b)?
+    let ob = oct_box_from_max_q(max_q)?
+    if max_q != ob.max_q || center_v != ob.center {
+        fail Error.new("octahedron transform: invalid max_q=${max_q} or center=${center_v}")
+    }
+    ob
+}
+
+priv fn oct_canon_is_in_bottom_left(px: i32, py: i32) -> bool {
+    if px == 0 && py == 0 {
+        return true
+    }
+    px < 0 && py <= 0
+}
+
+priv fn oct_canon_get_rotation_count(px: i32, py: i32) -> i32 {
+    if px == 0 {
+        if py == 0 {
+            0
+        } else if py > 0 {
+            3
+        } else {
+            1
+        }
+    } else if px > 0 {
+        if py >= 0 { 2 } else { 1 }
+    } else if py <= 0 {
+        0
+    } else {
+        3
+    }
+}
+
+priv fn oct_canon_rotate(px: i32, py: i32, rot: i32) -> (i32, i32) {
+    match rot {
+        1 => (py, wrap_neg_i32(px)),
+        2 => (wrap_neg_i32(px), wrap_neg_i32(py)),
+        3 => (wrap_neg_i32(py), px),
+        _ => (px, py),
+    }
+}
+
+priv fn oct_canon_apply_pair(
+    ob: OctBox,
+    pred0: i32,
+    pred1: i32,
+    corr0: i32,
+    corr1: i32,
+) -> (i32, i32) {
+    let cv = ob.center
+    let px = wrap_sub_i32(pred0, cv)
+    let py = wrap_sub_i32(pred1, cv)
+    let in_diamond = oct_is_in_diamond(ob, px, py)
+    if !in_diamond {
+        let inv = oct_invert_diamond(ob, px, py)
+        px = inv.0
+        py = inv.1
+    }
+    let in_bl = oct_canon_is_in_bottom_left(px, py)
+    let rot = oct_canon_get_rotation_count(px, py)
+    if !in_bl {
+        let r = oct_canon_rotate(px, py, rot)
+        px = r.0
+        py = r.1
+    }
+    let ox = oct_mod_max(ob, wrap_add_i32(px, corr0))
+    let oy = oct_mod_max(ob, wrap_add_i32(py, corr1))
+    if !in_bl {
+        let rev_rot = (4 - rot) % 4
+        let r = oct_canon_rotate(ox, oy, rev_rot)
+        ox = r.0
+        oy = r.1
+    }
+    if !in_diamond {
+        let inv = oct_invert_diamond(ob, ox, oy)
+        ox = inv.0
+        oy = inv.1
+    }
+    (wrap_add_i32(ox, cv), wrap_add_i32(oy, cv))
+}
+
+// --- Unified corner-table accessors (base or attribute seam table) ---
+
+priv fn mesh_vertex(conn: DecodedConnectivity, use_attr: bool, att_idx: u64, c: u32) -> u32 {
+    if use_attr {
+        act_vertex(conn.corner_table, conn.attr_tables[att_idx], c)
+    } else {
+        ct_vertex(conn.corner_table, c)
+    }
+}
+
+priv fn mesh_opp(conn: DecodedConnectivity, use_attr: bool, att_idx: u64, c: u32) -> u32 {
+    if use_attr {
+        act_opp(conn.corner_table, conn.attr_tables[att_idx], c)
+    } else {
+        ct_opp(conn.corner_table, c)
+    }
+}
+
+priv fn mesh_swing_left(conn: DecodedConnectivity, use_attr: bool, att_idx: u64, c: u32) -> u32 {
+    if use_attr {
+        act_swing_left(conn.corner_table, conn.attr_tables[att_idx], c)
+    } else {
+        ct_swing_left(conn.corner_table, c)
+    }
+}
+
+priv fn mesh_swing_right(conn: DecodedConnectivity, use_attr: bool, att_idx: u64, c: u32) -> u32 {
+    if use_attr {
+        act_swing_right(conn.corner_table, conn.attr_tables[att_idx], c)
+    } else {
+        ct_swing_right(conn.corner_table, c)
+    }
+}
+
+priv fn mesh_next(c: u32) -> u32 {
+    ct_next(c)
+}
+
+priv fn mesh_prev(c: u32) -> u32 {
+    ct_prev(c)
+}
+
+// --- Parallelogram helper ---
+
+priv fn compute_parallelogram_pred(
+    p: u32,
+    ci: u32,
+    conn: DecodedConnectivity,
+    use_attr: bool,
+    att_idx: u64,
+    vert_to_entry: [u32],
+    out_data: [i32],
+    nc: u64,
+    mut pred_out: Vec<i32>,
+    pred_base: u64,
+) -> bool {
+    let oci = mesh_opp(conn, use_attr, att_idx, ci)
+    if oci == INVALID_INDEX {
+        return false
+    }
+    let v_opp_raw = mesh_vertex(conn, use_attr, att_idx, oci)
+    let v_next_raw = mesh_vertex(conn, use_attr, att_idx, mesh_next(oci))
+    let v_prev_raw = mesh_vertex(conn, use_attr, att_idx, mesh_prev(oci))
+    let vlen = vert_to_entry.len()
+    if v_opp_raw == INVALID_INDEX || v_next_raw == INVALID_INDEX || v_prev_raw == INVALID_INDEX {
+        return false
+    }
+    if v_opp_raw.to_u64() >= vlen || v_next_raw.to_u64() >= vlen || v_prev_raw.to_u64() >= vlen {
+        return false
+    }
+    let e_opp = vert_to_entry[v_opp_raw.to_u64()]
+    let e_next = vert_to_entry[v_next_raw.to_u64()]
+    let e_prev = vert_to_entry[v_prev_raw.to_u64()]
+    if e_opp < p && e_next < p && e_prev < p {
+        let o_opp = e_opp.to_u64() * nc
+        let o_next = e_next.to_u64() * nc
+        let o_prev = e_prev.to_u64() * nc
+        let c: u64 = 0
+        while c < nc {
+            let vn = out_data[o_next + c].to_i64()
+            let vp = out_data[o_prev + c].to_i64()
+            let vo = out_data[o_opp + c].to_i64()
+            pred_out[pred_base + c] = i64_to_i32_wrap(wrap_sub_i64(wrap_add_i64(vn, vp), vo))
+            c = c + 1
+        }
+        return true
+    }
+    false
+}
+
+// --- Portable POSITION lookup ---
+
+priv fn get_pos_for_entry(
+    entry_id: u32,
+    entry_to_point: [u32],
+    pos_point_to_entry: [u32],
+    pos_portable: [i32],
+) -> (i64, i64, i64) fails { Error } {
+    if entry_id.to_u64() >= entry_to_point.len() {
+        fail Error.new("parent position lookup: entry_id ${entry_id} out of range")
+    }
+    let pid = entry_to_point[entry_id.to_u64()]
+    if pid.to_u64() >= pos_point_to_entry.len() {
+        fail Error.new("parent position lookup: point_id ${pid} out of range")
+    }
+    let pos_entry = pos_point_to_entry[pid.to_u64()]
+    if pos_entry == INVALID_INDEX {
+        fail Error.new("parent position lookup: unmapped point_id ${pid}")
+    }
+    let base = pos_entry.to_u64() * 3u64
+    if base + 2u64 >= pos_portable.len() {
+        fail Error.new("parent position lookup: portable index out of range")
+    }
+    (
+        pos_portable[base].to_i64(),
+        pos_portable[base + 1u64].to_i64(),
+        pos_portable[base + 2u64].to_i64(),
+    )
+}
+
+priv fn get_pos_for_corner(
+    ci: u32,
+    conn: DecodedConnectivity,
+    use_attr: bool,
+    att_idx: u64,
+    vert_to_entry: [u32],
+    entry_to_point: [u32],
+    pos_point_to_entry: [u32],
+    pos_portable: [i32],
+) -> (i64, i64, i64) fails { Error } {
+    let vid = mesh_vertex(conn, use_attr, att_idx, ci)
+    if vid == INVALID_INDEX || vid.to_u64() >= vert_to_entry.len() {
+        fail Error.new("geometric normal: invalid vertex for corner ${ci}")
+    }
+    let entry_id = vert_to_entry[vid.to_u64()]
+    get_pos_for_entry(entry_id, entry_to_point, pos_point_to_entry, pos_portable)?
+}
+
+// --- Prediction scheme reconstruction ---
+
+priv fn apply_delta_wrap(
+    mut out_data: Vec<i32>,
+    num_entries: u64,
+    nc: u64,
+    wt: WrapTransform,
+) {
+    let c: u64 = 0
+    while c < nc {
+        out_data[c] = wrap_xform_apply_one(wt, 0i32, out_data[c])
+        c = c + 1
+    }
+    let p: u64 = 1
+    while p < num_entries {
+        let dst = p * nc
+        let src = dst - nc
+        let j: u64 = 0
+        while j < nc {
+            out_data[dst + j] = wrap_xform_apply_one(wt, out_data[src + j], out_data[dst + j])
+            j = j + 1
+        }
+        p = p + 1
+    }
+}
+
+priv fn apply_delta_oct_canon(
+    mut out_data: Vec<i32>,
+    num_entries: u64,
+    ob: OctBox,
+) {
+    let r0 = oct_canon_apply_pair(ob, 0i32, 0i32, out_data[0], out_data[1])
+    out_data[0] = r0.0
+    out_data[1] = r0.1
+    let p: u64 = 1
+    while p < num_entries {
+        let dst = p * 2u64
+        let src = dst - 2u64
+        let rp = oct_canon_apply_pair(
+            ob,
+            out_data[src],
+            out_data[src + 1u64],
+            out_data[dst],
+            out_data[dst + 1u64],
+        )
+        out_data[dst] = rp.0
+        out_data[dst + 1u64] = rp.1
+        p = p + 1
+    }
+}
+
+priv fn apply_parallelogram_wrap(
+    mut out_data: Vec<i32>,
+    num_entries: u64,
+    nc: u64,
+    wt: WrapTransform,
+    conn: DecodedConnectivity,
+    use_attr: bool,
+    att_idx: u64,
+    entry_to_corner: [u32],
+    vert_to_entry: [u32],
+) {
+    let pred_vals = Vec.filled<i32>(nc, 0i32)
+    let c: u64 = 0
+    while c < nc {
+        out_data[c] = wrap_xform_apply_one(wt, 0i32, out_data[c])
+        c = c + 1
+    }
+    let p: u64 = 1
+    while p < num_entries {
+        let ci = entry_to_corner[p]
+        let dst = p * nc
+        let ok = compute_parallelogram_pred(
+            p.to_u32(),
+            ci,
+            conn,
+            use_attr,
+            att_idx,
+            vert_to_entry,
+            out_data.view_of(),
+            nc,
+            mut pred_vals,
+            0u64,
+        )
+        let j: u64 = 0
+        if ok {
+            while j < nc {
+                out_data[dst + j] = wrap_xform_apply_one(wt, pred_vals[j], out_data[dst + j])
+                j = j + 1
+            }
+        } else {
+            let src = dst - nc
+            while j < nc {
+                out_data[dst + j] = wrap_xform_apply_one(wt, out_data[src + j], out_data[dst + j])
+                j = j + 1
+            }
+        }
+        p = p + 1
+    }
+}
+
+priv fn decode_and_apply_constrained_multi_parallelogram(
+    data: [u8],
+    mut b: Buf,
+    mut out_data: Vec<i32>,
+    num_entries: u64,
+    nc: u64,
+    conn: DecodedConnectivity,
+    use_attr: bool,
+    att_idx: u64,
+    entry_to_corner: [u32],
+    vert_to_entry: [u32],
+    mut budget: WorkingBudget,
+) fails { Error } {
+    let k_max: u64 = 4
+    let num_corners: u64 = conn.num_faces.to_u64() * 3u64
+    let crease_flags: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(k_max)
+    let total_flags_bytes: u64 = 0u64
+    let ctx: u64 = 0
+    while ctx < k_max {
+        let num_flags = decode_varint_u32(data, mut b)?
+        if num_flags.to_u64() > num_corners {
+            fail Error.new("constrained multi-parallelogram: num_flags ${num_flags} > num_corners ${num_corners}")
+        }
+        budget_charge(mut budget, num_flags.to_u64(), "constrained multi-parallelogram flags")?
+        total_flags_bytes = total_flags_bytes + num_flags.to_u64()
+        let init_cap = std.num.min<u64>(num_flags.to_u64(), 4096u64)
+        let flags: Vec<u8> = Vec.with_capacity<u8>(init_cap)
+        if num_flags > 0 {
+            let rbd = rans_bit_start(data, mut b)?
+            let j: u32 = 0
+            while j < num_flags {
+                let bit = rans_bit_next(data, mut rbd)?
+                flags.push(bit.to_u8())
+                j = j + 1
+            }
+        }
+        crease_flags.push(move flags)
+        ctx = ctx + 1
+    }
+    let wt = wrap_xform_decode(data, mut b)?
+    if num_entries == 0 {
+        budget_release(mut budget, total_flags_bytes)
+        return
+    }
+    let pred_vals = Vec.filled<i32>(k_max * nc, 0i32)
+    let multi_pred = Vec.filled<i32>(nc, 0i32)
+    let crease_pos = Vec.filled<u64>(k_max, 0u64)
+
+    let c0: u64 = 0
+    while c0 < nc {
+        out_data[c0] = wrap_xform_apply_one(wt, 0i32, out_data[c0])
+        c0 = c0 + 1
+    }
+
+    let p: u64 = 1
+    while p < num_entries {
+        let start_corner = entry_to_corner[p]
+        let corner_id = start_corner
+        let num_p: u64 = 0
+        let first_pass = true
+        let steps: u64 = 0
+        while corner_id != INVALID_INDEX && steps <= num_corners {
+            let ok = compute_parallelogram_pred(
+                p.to_u32(),
+                corner_id,
+                conn,
+                use_attr,
+                att_idx,
+                vert_to_entry,
+                out_data.view_of(),
+                nc,
+                mut pred_vals,
+                num_p * nc,
+            )
+            if ok {
+                num_p = num_p + 1
+                if num_p == k_max {
+                    break
+                }
+            }
+            corner_id = if first_pass {
+                mesh_swing_left(conn, use_attr, att_idx, corner_id)
+            } else {
+                mesh_swing_right(conn, use_attr, att_idx, corner_id)
+            }
+            if corner_id == start_corner {
+                break
+            }
+            if corner_id == INVALID_INDEX && first_pass {
+                first_pass = false
+                corner_id = mesh_swing_right(conn, use_attr, att_idx, start_corner)
+            }
+            steps = steps + 1
+        }
+
+        let num_used: u64 = 0
+        if num_p > 0 {
+            let z: u64 = 0
+            while z < nc {
+                multi_pred[z] = 0i32
+                z = z + 1
+            }
+            let cidx = num_p - 1u64
+            let k: u64 = 0
+            while k < num_p {
+                let pos = crease_pos[cidx]
+                crease_pos[cidx] = pos + 1u64
+                if pos >= crease_flags[cidx].len() {
+                    fail Error.new("constrained multi-parallelogram: crease flag underrun")
+                }
+                if crease_flags[cidx][pos] == 0u8 {
+                    num_used = num_used + 1u64
+                    let j: u64 = 0
+                    while j < nc {
+                        multi_pred[j] = wrap_add_i32(multi_pred[j], pred_vals[k * nc + j])
+                        j = j + 1
+                    }
+                }
+                k = k + 1
+            }
+        }
+
+        let dst = p * nc
+        if num_used == 0 {
+            let src = dst - nc
+            let j: u64 = 0
+            while j < nc {
+                out_data[dst + j] = wrap_xform_apply_one(wt, out_data[src + j], out_data[dst + j])
+                j = j + 1
+            }
+        } else {
+            let div = num_used.to_i32()
+            let j: u64 = 0
+            while j < nc {
+                // Signed division of 32-bit wrapped unsigned sum (matches google/draco).
+                let avg = multi_pred[j] / div
+                out_data[dst + j] = wrap_xform_apply_one(wt, avg, out_data[dst + j])
+                j = j + 1
+            }
+        }
+        p = p + 1
+    }
+    budget_release(mut budget, total_flags_bytes)
+}
+
+priv fn decode_and_apply_tex_coords_portable(
+    data: [u8],
+    mut b: Buf,
+    mut out_data: Vec<i32>,
+    num_entries: u64,
+    nc: u64,
+    conn: DecodedConnectivity,
+    use_attr: bool,
+    att_idx: u64,
+    entry_to_corner: [u32],
+    vert_to_entry: [u32],
+    entry_to_point: [u32],
+    pos_point_to_entry: [u32],
+    pos_portable: [i32],
+    mut budget: WorkingBudget,
+) fails { Error } {
+    if nc != 2u64 {
+        fail Error.new("tex_coords_portable: expected 2 components, got ${nc}")
+    }
+    let num_orientations = buf_read_i32_le(data, mut b)?
+    if num_orientations < 0 || num_orientations.to_u64() > num_entries {
+        fail Error.new("tex_coords_portable: invalid num_orientations ${num_orientations}")
+    }
+    let orient_bytes = num_orientations.to_u64()
+    budget_charge(mut budget, orient_bytes, "tex_coords_portable orientations")?
+    let init_cap = std.num.min<u64>(orient_bytes, 4096u64)
+    let orientations: Vec<bool> = Vec.with_capacity<bool>(init_cap)
+    let last_orient = true
+    let rbd = rans_bit_start(data, mut b)?
+    let oi: i32 = 0
+    while oi < num_orientations {
+        let bit = rans_bit_next(data, mut rbd)?
+        if bit == 0 {
+            last_orient = !last_orient
+        }
+        orientations.push(last_orient)
+        oi = oi + 1
+    }
+    let wt = wrap_xform_decode(data, mut b)?
+    if num_entries == 0 {
+        budget_release(mut budget, orient_bytes)
+        return
+    }
+
+    let p: u64 = 0
+    while p < num_entries {
+        let p32 = p.to_u32()
+        let ci = entry_to_corner[p]
+        let next_c = mesh_next(ci)
+        let prev_c = mesh_prev(ci)
+        let next_v = mesh_vertex(conn, use_attr, att_idx, next_c)
+        let prev_v = mesh_vertex(conn, use_attr, att_idx, prev_c)
+        if next_v == INVALID_INDEX || prev_v == INVALID_INDEX {
+            fail Error.new("tex_coords_portable: invalid neighbor vertex")
+        }
+        if next_v.to_u64() >= vert_to_entry.len() || prev_v.to_u64() >= vert_to_entry.len() {
+            fail Error.new("tex_coords_portable: neighbor vertex out of bounds")
+        }
+        let next_id = vert_to_entry[next_v.to_u64()]
+        let prev_id = vert_to_entry[prev_v.to_u64()]
+
+        let pred0: i32 = 0
+        let pred1: i32 = 0
+        let computed = false
+
+        if prev_id < p32 && next_id < p32 {
+            let n_off = next_id.to_u64() * 2u64
+            let p_off = prev_id.to_u64() * 2u64
+            let nu0 = out_data[n_off].to_i64()
+            let nu1 = out_data[n_off + 1u64].to_i64()
+            let pu0 = out_data[p_off].to_i64()
+            let pu1 = out_data[p_off + 1u64].to_i64()
+            if pu0 == nu0 && pu1 == nu1 {
+                pred0 = i64_to_i32_wrap(pu0)
+                pred1 = i64_to_i32_wrap(pu1)
+                computed = true
+            } else {
+                let tip_pos = get_pos_for_entry(p32, entry_to_point, pos_point_to_entry, pos_portable)?
+                let next_pos = get_pos_for_entry(next_id, entry_to_point, pos_point_to_entry, pos_portable)?
+                let prev_pos = get_pos_for_entry(prev_id, entry_to_point, pos_point_to_entry, pos_portable)?
+
+                let pn0 = wrap_sub_i64(prev_pos.0, next_pos.0)
+                let pn1 = wrap_sub_i64(prev_pos.1, next_pos.1)
+                let pn2 = wrap_sub_i64(prev_pos.2, next_pos.2)
+                let pn_norm2_sq = wrap_add_u64(
+                    wrap_add_u64(
+                        wrap_mul_i64(pn0, pn0).to_u64(),
+                        wrap_mul_i64(pn1, pn1).to_u64(),
+                    ),
+                    wrap_mul_i64(pn2, pn2).to_u64(),
+                )
+                if pn_norm2_sq != 0u64 {
+                    let cn0 = wrap_sub_i64(tip_pos.0, next_pos.0)
+                    let cn1 = wrap_sub_i64(tip_pos.1, next_pos.1)
+                    let cn2 = wrap_sub_i64(tip_pos.2, next_pos.2)
+                    let cn_dot_pn = wrap_add_i64(
+                        wrap_add_i64(wrap_mul_i64(pn0, cn0), wrap_mul_i64(pn1, cn1)),
+                        wrap_mul_i64(pn2, cn2),
+                    )
+                    let pn_uv0 = wrap_sub_i64(pu0, nu0)
+                    let pn_uv1 = wrap_sub_i64(pu1, nu1)
+
+                    let n_uv_max = std.num.max<i64>(abs_i64_sat(nu0), abs_i64_sat(nu1))
+                    if n_uv_max.to_u64() > i64.MAX.to_u64() / pn_norm2_sq {
+                        fail Error.new("tex_coords_portable: n_uv overflow")
+                    }
+                    let pn_uv_max = std.num.max<i64>(abs_i64_sat(pn_uv0), abs_i64_sat(pn_uv1))
+                    if pn_uv_max == 0 || abs_i64_sat(cn_dot_pn) > i64.MAX / pn_uv_max {
+                        fail Error.new("tex_coords_portable: cn_dot_pn * pn_uv overflow")
+                    }
+                    let pn_norm2_i64 = pn_norm2_sq.to_i64()
+                    let x_uv0 = wrap_add_i64(wrap_mul_i64(nu0, pn_norm2_i64), wrap_mul_i64(cn_dot_pn, pn_uv0))
+                    let x_uv1 = wrap_add_i64(wrap_mul_i64(nu1, pn_norm2_i64), wrap_mul_i64(cn_dot_pn, pn_uv1))
+
+                    let pn_max = std.num.max<i64>(
+                        std.num.max<i64>(abs_i64_sat(pn0), abs_i64_sat(pn1)),
+                        abs_i64_sat(pn2),
+                    )
+                    if pn_max == 0 || abs_i64_sat(cn_dot_pn) > i64.MAX / pn_max {
+                        fail Error.new("tex_coords_portable: cn_dot_pn * pn overflow")
+                    }
+                    if pn_norm2_i64 == 0 || pn_norm2_i64 == -1 {
+                        fail Error.new("tex_coords_portable: invalid pn_norm2_i64")
+                    }
+                    // Matches C++ VectorD<int64_t, 3>::operator/(const int64_t&).
+                    let proj0 = wrap_mul_i64(cn_dot_pn, pn0)
+                    let proj1 = wrap_mul_i64(cn_dot_pn, pn1)
+                    let proj2 = wrap_mul_i64(cn_dot_pn, pn2)
+                    let x_pos0 = wrap_add_i64(next_pos.0, proj0 / pn_norm2_i64)
+                    let x_pos1 = wrap_add_i64(next_pos.1, proj1 / pn_norm2_i64)
+                    let x_pos2 = wrap_add_i64(next_pos.2, proj2 / pn_norm2_i64)
+
+                    let dx0 = wrap_sub_i64(tip_pos.0, x_pos0)
+                    let dx1 = wrap_sub_i64(tip_pos.1, x_pos1)
+                    let dx2 = wrap_sub_i64(tip_pos.2, x_pos2)
+                    let cx_norm2_sq = wrap_add_u64(
+                        wrap_add_u64(
+                            wrap_mul_i64(dx0, dx0).to_u64(),
+                            wrap_mul_i64(dx1, dx1).to_u64(),
+                        ),
+                        wrap_mul_i64(dx2, dx2).to_u64(),
+                    )
+                    let norm_sq_root = int_sqrt_u64(wrap_mul_u64(cx_norm2_sq, pn_norm2_sq)).to_i64()
+                    let cx_uv0 = wrap_mul_i64(pn_uv1, norm_sq_root)
+                    let cx_uv1 = wrap_mul_i64(wrap_sub_i64(0i64, pn_uv0), norm_sq_root)
+
+                    if orientations.is_empty() {
+                        fail Error.new("tex_coords_portable: orientation stack underrun")
+                    }
+                    let orient = orientations.pop() catch { _ => fail Error.new("tex_coords_portable: orientation pop failed") }
+                    let sum0 = if orient {
+                        wrap_add_u64(x_uv0.to_u64(), cx_uv0.to_u64()).to_i64()
+                    } else {
+                        wrap_sub_u64(x_uv0.to_u64(), cx_uv0.to_u64()).to_i64()
+                    }
+                    let sum1 = if orient {
+                        wrap_add_u64(x_uv1.to_u64(), cx_uv1.to_u64()).to_i64()
+                    } else {
+                        wrap_sub_u64(x_uv1.to_u64(), cx_uv1.to_u64()).to_i64()
+                    }
+                    // Matches C++ VectorD<int64_t, 2>::operator/(const int64_t&).
+                    let pred_u = sum0 / pn_norm2_i64
+                    let pred_v = sum1 / pn_norm2_i64
+                    pred0 = i64_to_i32_wrap(pred_u)
+                    pred1 = i64_to_i32_wrap(pred_v)
+                    computed = true
+                }
+            }
+        }
+
+        if !computed {
+            // Exact upstream google/draco quirk: the second `if` is NOT `else if`,
+            // so `prev_id < p32 && next_id >= p32` falls through to `p32 - 1` (or 0).
+            let data_off: u64 = 0
+            let use_zero = false
+            if prev_id < p32 {
+                data_off = prev_id.to_u64() * 2u64
+            }
+            if next_id < p32 {
+                data_off = next_id.to_u64() * 2u64
+            } else if p32 > 0 {
+                data_off = (p32 - 1u32).to_u64() * 2u64
+            } else {
+                use_zero = true
+            }
+            if use_zero {
+                pred0 = 0i32
+                pred1 = 0i32
+            } else {
+                pred0 = out_data[data_off]
+                pred1 = out_data[data_off + 1u64]
+            }
+        }
+
+        let dst = p * 2u64
+        out_data[dst] = wrap_xform_apply_one(wt, pred0, out_data[dst])
+        out_data[dst + 1u64] = wrap_xform_apply_one(wt, pred1, out_data[dst + 1u64])
+        p = p + 1
+    }
+    budget_release(mut budget, orient_bytes)
+}
+
+priv fn decode_and_apply_geometric_normal(
+    data: [u8],
+    mut b: Buf,
+    mut out_data: Vec<i32>,
+    num_entries: u64,
+    conn: DecodedConnectivity,
+    use_attr: bool,
+    att_idx: u64,
+    entry_to_corner: [u32],
+    vert_to_entry: [u32],
+    entry_to_point: [u32],
+    pos_point_to_entry: [u32],
+    pos_portable: [i32],
+) fails { Error } {
+    // Note: geometric normal reads transform data FIRST, then flip bits.
+    let ob = oct_canon_xform_decode(data, mut b)?
+    let flip_rbd = rans_bit_start(data, mut b)?
+    let num_corners: u64 = conn.num_faces.to_u64() * 3u64
+    let upper_bound: i64 = 1i64 << 29
+
+    let data_id: u64 = 0
+    while data_id < num_entries {
+        let start_corner = entry_to_corner[data_id]
+        let pos_cent = get_pos_for_corner(
+            start_corner,
+            conn,
+            use_attr,
+            att_idx,
+            vert_to_entry,
+            entry_to_point,
+            pos_point_to_entry,
+            pos_portable,
+        )?
+        // VertexCornersIterator around start_corner (SwingLeft, then SwingRight on boundary).
+        let n0: u64 = 0
+        let n1: u64 = 0
+        let n2: u64 = 0
+        let cur = start_corner
+        let left_trav = true
+        let steps: u64 = 0
+        while cur != INVALID_INDEX && steps <= num_corners {
+            let c_next = mesh_next(cur)
+            let c_prev = mesh_prev(cur)
+            let pos_next = get_pos_for_corner(
+                c_next,
+                conn,
+                use_attr,
+                att_idx,
+                vert_to_entry,
+                entry_to_point,
+                pos_point_to_entry,
+                pos_portable,
+            )?
+            let pos_prev = get_pos_for_corner(
+                c_prev,
+                conn,
+                use_attr,
+                att_idx,
+                vert_to_entry,
+                entry_to_point,
+                pos_point_to_entry,
+                pos_portable,
+            )?
+            let dn0 = wrap_sub_i64(pos_next.0, pos_cent.0)
+            let dn1 = wrap_sub_i64(pos_next.1, pos_cent.1)
+            let dn2 = wrap_sub_i64(pos_next.2, pos_cent.2)
+            let dp0 = wrap_sub_i64(pos_prev.0, pos_cent.0)
+            let dp1 = wrap_sub_i64(pos_prev.1, pos_cent.1)
+            let dp2 = wrap_sub_i64(pos_prev.2, pos_cent.2)
+            let cx = wrap_sub_i64(wrap_mul_i64(dn1, dp2), wrap_mul_i64(dn2, dp1))
+            let cy = wrap_sub_i64(wrap_mul_i64(dn2, dp0), wrap_mul_i64(dn0, dp2))
+            let cz = wrap_sub_i64(wrap_mul_i64(dn0, dp1), wrap_mul_i64(dn1, dp0))
+            n0 = wrap_add_u64(n0, cx.to_u64())
+            n1 = wrap_add_u64(n1, cy.to_u64())
+            n2 = wrap_add_u64(n2, cz.to_u64())
+
+            if left_trav {
+                let next_c = mesh_swing_left(conn, use_attr, att_idx, cur)
+                if next_c == INVALID_INDEX {
+                    cur = mesh_swing_right(conn, use_attr, att_idx, start_corner)
+                    left_trav = false
+                } else if next_c == start_corner {
+                    cur = INVALID_INDEX
+                } else {
+                    cur = next_c
+                }
+            } else {
+                cur = mesh_swing_right(conn, use_attr, att_idx, cur)
+            }
+            steps = steps + 1
+        }
+
+        let ni0 = n0.to_i64()
+        let ni1 = n1.to_i64()
+        let ni2 = n2.to_i64()
+        let abs_sum = vec3_abs_sum_i64(ni0, ni1, ni2)
+        if abs_sum > upper_bound {
+            let quotient = abs_sum / upper_bound
+            ni0 = ni0 / quotient
+            ni1 = ni1 / quotient
+            ni2 = ni2 / quotient
+        }
+        let canon = oct_canonicalize_int_vec(ob, ni0.to_i32(), ni1.to_i32(), ni2.to_i32())
+        let flip = rans_bit_next(data, mut flip_rbd)?
+        let p0 = if flip != 0 { -canon.0 } else { canon.0 }
+        let p1 = if flip != 0 { -canon.1 } else { canon.1 }
+        let p2 = if flip != 0 { -canon.2 } else { canon.2 }
+        let oct = oct_int_vec_to_coords(ob, p0, p1, p2)
+        let dst = data_id * 2u64
+        let out_pair = oct_canon_apply_pair(ob, oct.0, oct.1, out_data[dst], out_data[dst + 1u64])
+        out_data[dst] = out_pair.0
+        out_data[dst + 1u64] = out_pair.1
+        data_id = data_id + 1
+    }
+}
+
+// --- Attribute decoder metadata & state ---
+
+@derive(Copy)
+priv struct DecHeader {
+    att_data_id: i8
+    dec_type: u8
+    trav_method: u8
+    attr_start: u64
+    attr_count: u64
+}
+
+@derive(Copy)
+priv struct AttrDesc {
+    unique_id: u32
+    att_type: u8
+    data_type: u8
+    num_components: u8
+    normalized: bool
+    seq_dec_type: u8
+    byte_stride: u32
+}
+
+priv struct AttrPortable {
+    has_portable: bool
+    portable_nc: u8
+    portable_data: Vec<i32>
+    raw_data: Vec<u8>
+    quant_mins: Vec<f32>
+    quant_range: f32
+    qbits: u8
+}
+
+priv fn attr_portable_empty() -> AttrPortable {
+    AttrPortable {
+        has_portable: false,
+        portable_nc: 0,
+        portable_data: Vec.new<i32>(),
+        raw_data: Vec.new<u8>(),
+        quant_mins: Vec.new<f32>(),
+        quant_range: 0.0,
+        qbits: 0,
+    }
+}
+
+priv fn check_parent_pos_ready(
+    has_first_pos: bool,
+    pos_ready: bool,
+    pos_valid: bool,
+    scheme_name: str,
+) fails { Error } {
+    if !has_first_pos || !pos_ready || !pos_valid {
+        fail Error.new("${scheme_name}: requires decoded 3-component portable POSITION attribute")
+    }
+}
+
+priv fn decode_corrections(
+    data: [u8],
+    mut b: Buf,
+    num_values: u64,
+    portable_nc: u8,
+    are_corrections_positive: bool,
+    limits: Limits,
+    mut budget: WorkingBudget,
+) -> Vec<i32> fails { Error } {
+    let compressed = buf_read_u8(data, mut b)?
+    if compressed > 0 {
+        let syms = decode_symbols_budgeted(data, mut b, num_values, portable_nc.to_u32(), limits, mut budget)?
+        budget_charge_mul(mut budget, num_values, 4u64, "attribute corrections")?
+        let corr: Vec<i32> = Vec.with_capacity<i32>(num_values)
+        let si: u64 = 0
+        while si < num_values {
+            let s = syms[si]
+            if are_corrections_positive {
+                corr.push(s.to_i32())
+            } else {
+                corr.push(sym_to_i32(s))
+            }
+            si = si + 1
+        }
+        budget_release(mut budget, num_values * 4u64)
+        corr
+    } else {
+        let num_bytes = buf_read_u8(data, mut b)?
+        if num_bytes > 4u8 {
+            fail Error.new("attribute: uncompressed num_bytes ${num_bytes} > 4")
+        }
+        let need_bytes = match checked_mul_u64(num_values, num_bytes.to_u64()) {
+            .Some(v) => v,
+            .None => fail Error.new("attribute: uncompressed byte size overflow"),
+        }
+        let rem = if b.pos <= data.len() { data.len() - b.pos } else { 0u64 }
+        if need_bytes > rem {
+            fail Error.new("attribute: uncompressed data truncated (need ${need_bytes}, remaining ${rem})")
+        }
+        budget_charge_mul(mut budget, num_values, 4u64, "attribute uncompressed corrections")?
+        let corr: Vec<i32> = Vec.with_capacity<i32>(num_values)
+        let i: u64 = 0
+        while i < num_values {
+            let s = read_uncompressed_u32_le(data, mut b, num_bytes)?
+            if are_corrections_positive {
+                corr.push(s.to_i32())
+            } else {
+                corr.push(sym_to_i32(s))
+            }
+            i = i + 1
+        }
+        corr
+    }
+}
+
+priv fn decode_portable_attr(
+    data: [u8],
+    mut b: Buf,
+    desc: AttrDesc,
+    conn: DecodedConnectivity,
+    use_attr: bool,
+    att_idx: u64,
+    num_entries: u64,
+    entry_to_corner: [u32],
+    vert_to_entry: [u32],
+    entry_to_point: [u32],
+    has_first_pos: bool,
+    pos_ready: bool,
+    pos_valid: bool,
+    pos_point_to_entry: [u32],
+    pos_portable: [i32],
+    limits: Limits,
+    mut budget: WorkingBudget,
+) -> AttrPortable fails { Error } {
+    let ap = attr_portable_empty()
+    if desc.seq_dec_type == SEQ_DEC_GENERIC {
+        let raw_len = match checked_mul_u64(num_entries, desc.byte_stride.to_u64()) {
+            .Some(v) => v,
+            .None => fail Error.new("generic attribute: byte length overflow"),
+        }
+        if raw_len > limits.max_output_bytes {
+            fail Error.new("generic attribute: byte length ${raw_len} exceeds limit")
+        }
+        let start = buf_skip(data, mut b, raw_len)?
+        budget_charge(mut budget, raw_len, "generic attribute raw_data")?
+        let raw: Vec<u8> = Vec.with_capacity<u8>(raw_len)
+        let i: u64 = 0
+        while i < raw_len {
+            raw.push(data[start + i])
+            i = i + 1
+        }
+        ap.raw_data = move raw
+        return ap
+    }
+
+    let portable_nc: u8 = if desc.seq_dec_type == SEQ_DEC_NORMALS {
+        2u8
+    } else {
+        desc.num_components
+    }
+    let nc64 = portable_nc.to_u64()
+    let num_values = match checked_mul_u64(num_entries, nc64) {
+        .Some(v) => v,
+        .None => fail Error.new("attribute: value count overflow"),
+    }
+    if num_values > limits.max_symbols {
+        fail Error.new("attribute: value count ${num_values} exceeds max_symbols")
+    }
+
+    let pred_scheme = buf_read_i8(data, mut b)?
+    if pred_scheme < -1i8 || pred_scheme > PRED_GEOMETRIC_NORMAL {
+        fail Error.new("attribute: invalid prediction scheme ${pred_scheme}")
+    }
+    let pred_transform: i8 = -1i8
+    if pred_scheme != -1i8 {
+        pred_transform = buf_read_i8(data, mut b)?
+        if pred_transform < 0i8 || pred_transform > XFORM_OCTAHEDRON_CANONICALIZED {
+            fail Error.new("attribute: invalid prediction transform ${pred_transform}")
+        }
+    }
+
+    // Validate scheme/transform combination and match google/draco factory rules.
+    let active_scheme: i8 = -1i8
+    let active_xform: i8 = -1i8
+    if pred_scheme != -1i8 && pred_transform != -1i8 {
+        if desc.seq_dec_type == SEQ_DEC_NORMALS {
+            if pred_transform == XFORM_OCTAHEDRON_CANONICALIZED {
+                if pred_scheme == PRED_GEOMETRIC_NORMAL && !conn.is_sequential {
+                    check_parent_pos_ready(has_first_pos, pos_ready, pos_valid, "geometric_normal")?
+                    active_scheme = PRED_GEOMETRIC_NORMAL
+                    active_xform = XFORM_OCTAHEDRON_CANONICALIZED
+                } else {
+                    // Per prediction_scheme_decoder_factory.h, non-geometric schemes
+                    // fall back to DeltaDecoder with OCT_CANON transform.
+                    active_scheme = PRED_DIFFERENCE
+                    active_xform = XFORM_OCTAHEDRON_CANONICALIZED
+                }
+            } else {
+                fail Error.new("normal attribute: unsupported prediction transform ${pred_transform}")
+            }
+        } else {
+            if pred_transform != XFORM_WRAP {
+                fail Error.new("attribute: unsupported prediction transform ${pred_transform}")
+            }
+            active_xform = XFORM_WRAP
+            if conn.is_sequential || pred_scheme == PRED_DIFFERENCE {
+                active_scheme = PRED_DIFFERENCE
+            } else if pred_scheme == PRED_PARALLELOGRAM {
+                active_scheme = PRED_PARALLELOGRAM
+            } else if pred_scheme == PRED_CONSTRAINED_MULTI_PARALLELOGRAM {
+                active_scheme = PRED_CONSTRAINED_MULTI_PARALLELOGRAM
+            } else if pred_scheme == PRED_TEX_COORDS_PORTABLE {
+                check_parent_pos_ready(has_first_pos, pos_ready, pos_valid, "tex_coords_portable")?
+                active_scheme = PRED_TEX_COORDS_PORTABLE
+            } else {
+                fail Error.new("attribute: unsupported prediction scheme ${pred_scheme}")
+            }
+        }
+    }
+
+    let are_corrections_positive = active_xform == XFORM_OCTAHEDRON_CANONICALIZED
+    let out_data = decode_corrections(data, mut b, num_values, portable_nc, are_corrections_positive, limits, mut budget)?
+
+    if active_scheme != -1i8 {
+        if active_scheme == PRED_DIFFERENCE {
+            if active_xform == XFORM_OCTAHEDRON_CANONICALIZED {
+                let ob = oct_canon_xform_decode(data, mut b)?
+                if num_entries > 0 {
+                    apply_delta_oct_canon(mut out_data, num_entries, ob)
+                }
+            } else {
+                let wt = wrap_xform_decode(data, mut b)?
+                if num_entries > 0 {
+                    apply_delta_wrap(mut out_data, num_entries, nc64, wt)
+                }
+            }
+        } else if active_scheme == PRED_PARALLELOGRAM {
+            let wt = wrap_xform_decode(data, mut b)?
+            if num_entries > 0 {
+                apply_parallelogram_wrap(
+                    mut out_data,
+                    num_entries,
+                    nc64,
+                    wt,
+                    conn,
+                    use_attr,
+                    att_idx,
+                    entry_to_corner,
+                    vert_to_entry,
+                )
+            }
+        } else if active_scheme == PRED_CONSTRAINED_MULTI_PARALLELOGRAM {
+            decode_and_apply_constrained_multi_parallelogram(
+                data,
+                mut b,
+                mut out_data,
+                num_entries,
+                nc64,
+                conn,
+                use_attr,
+                att_idx,
+                entry_to_corner,
+                vert_to_entry,
+                mut budget,
+            )?
+        } else if active_scheme == PRED_TEX_COORDS_PORTABLE {
+            decode_and_apply_tex_coords_portable(
+                data,
+                mut b,
+                mut out_data,
+                num_entries,
+                nc64,
+                conn,
+                use_attr,
+                att_idx,
+                entry_to_corner,
+                vert_to_entry,
+                entry_to_point,
+                pos_point_to_entry,
+                pos_portable,
+                mut budget,
+            )?
+        } else if active_scheme == PRED_GEOMETRIC_NORMAL {
+            decode_and_apply_geometric_normal(
+                data,
+                mut b,
+                mut out_data,
+                num_entries,
+                conn,
+                use_attr,
+                att_idx,
+                entry_to_corner,
+                vert_to_entry,
+                entry_to_point,
+                pos_point_to_entry,
+                pos_portable,
+            )?
+        } else {
+            fail Error.new("attribute: unhandled active prediction scheme ${active_scheme}")
+        }
+    }
+
+    ap.has_portable = true
+    ap.portable_nc = portable_nc
+    ap.portable_data = move out_data
+    ap
+}
+
+priv fn decode_portable_transform_data(
+    data: [u8],
+    mut b: Buf,
+    desc: AttrDesc,
+    mut ap: AttrPortable,
+) fails { Error } {
+    if desc.seq_dec_type == SEQ_DEC_QUANTIZATION {
+        let nc = desc.num_components.to_u64()
+        let mins: Vec<f32> = Vec.with_capacity<f32>(nc)
+        let i: u64 = 0
+        while i < nc {
+            mins.push(buf_read_f32_le(data, mut b)?)
+            i = i + 1
+        }
+        let range = buf_read_f32_le(data, mut b)?
+        let qbits = buf_read_u8(data, mut b)?
+        if qbits < 1u8 || qbits > 30u8 {
+            fail Error.new("quantization attribute: invalid qbits ${qbits}")
+        }
+        ap.quant_mins = move mins
+        ap.quant_range = range
+        ap.qbits = qbits
+    } else if desc.seq_dec_type == SEQ_DEC_NORMALS {
+        let qbits = buf_read_u8(data, mut b)?
+        if qbits < 2u8 || qbits > 30u8 {
+            fail Error.new("normal attribute: invalid qbits ${qbits}")
+        }
+        ap.qbits = qbits
+    }
+}
+
+priv fn materialize_attribute(
+    desc: AttrDesc,
+    ap: AttrPortable,
+    num_points: u64,
+    num_entries: u64,
+    point_to_entry: [u32],
+) -> Attribute fails { Error } {
+    let stride64 = desc.byte_stride.to_u64()
+    let out_len = match checked_mul_u64(num_points, stride64) {
+        .Some(v) => v,
+        .None => fail Error.new("attribute output: byte length overflow"),
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(out_len)
+    let nc = desc.num_components.to_u64()
+
+    if desc.seq_dec_type == SEQ_DEC_GENERIC {
+        let p: u64 = 0
+        while p < num_points {
+            let entry = point_to_entry[p]
+            if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
+                fail Error.new("generic attribute: unmapped point ${p}")
+            }
+            let src_base = entry.to_u64() * stride64
+            let k: u64 = 0
+            while k < stride64 {
+                out.push(ap.raw_data[src_base + k])
+                k = k + 1
+            }
+            p = p + 1
+        }
+    } else if desc.seq_dec_type == SEQ_DEC_INTEGER {
+        let p: u64 = 0
+        while p < num_points {
+            let entry = point_to_entry[p]
+            if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
+                fail Error.new("integer attribute: unmapped point ${p}")
+            }
+            let src_base = entry.to_u64() * nc
+            let c: u64 = 0
+            while c < nc {
+                let v = ap.portable_data[src_base + c].to_u32()
+                if desc.data_type == DT_INT8 || desc.data_type == DT_UINT8 {
+                    out.push((v & 0xFFu32).to_u8())
+                } else if desc.data_type == DT_INT16 || desc.data_type == DT_UINT16 {
+                    push_u16_le(mut out, v)
+                } else if desc.data_type == DT_INT32 || desc.data_type == DT_UINT32 {
+                    push_u32_le(mut out, v)
+                } else {
+                    fail Error.new("integer attribute: unsupported data_type ${desc.data_type}")
+                }
+                c = c + 1
+            }
+            p = p + 1
+        }
+    } else if desc.seq_dec_type == SEQ_DEC_QUANTIZATION {
+        let max_q: i32 = ((1u32 << ap.qbits.to_u32()) - 1u32).to_i32()
+        let delta: f32 = ap.quant_range / max_q.to_f32()
+        let p: u64 = 0
+        while p < num_points {
+            let entry = point_to_entry[p]
+            if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
+                fail Error.new("quantized attribute: unmapped point ${p}")
+            }
+            let src_base = entry.to_u64() * nc
+            let c: u64 = 0
+            while c < nc {
+                let q = ap.portable_data[src_base + c]
+                let val: f32 = q.to_f32() * delta + ap.quant_mins[c]
+                push_f32_le(mut out, val)
+                c = c + 1
+            }
+            p = p + 1
+        }
+    } else if desc.seq_dec_type == SEQ_DEC_NORMALS {
+        let ob = oct_box_new(ap.qbits.to_i32())?
+        let p: u64 = 0
+        while p < num_points {
+            let entry = point_to_entry[p]
+            if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
+                fail Error.new("normal attribute: unmapped point ${p}")
+            }
+            let src_base = entry.to_u64() * 2u64
+            let s = ap.portable_data[src_base]
+            let t = ap.portable_data[src_base + 1u64]
+            let unit = oct_coords_to_unit_vec(ob, s, t)
+            push_f32_le(mut out, unit.0)
+            push_f32_le(mut out, unit.1)
+            push_f32_le(mut out, unit.2)
+            p = p + 1
+        }
+    } else {
+        fail Error.new("attribute: unknown sequential decoder type ${desc.seq_dec_type}")
+    }
+
+    Attribute {
+        unique_id: desc.unique_id,
+        att_type: desc.att_type,
+        data_type: desc.data_type,
+        num_components: desc.num_components,
+        normalized: desc.normalized,
+        byte_stride: desc.byte_stride,
+        data: move out,
+    }
+}
+
+priv fn build_point_to_entry_map(
+    conn: DecodedConnectivity,
+    use_attr: bool,
+    att_idx: u64,
+    vert_to_entry: [u32],
+) -> Vec<u32> fails { Error } {
+    let num_points = conn.num_points.to_u64()
+    let map = Vec.filled<u32>(num_points, INVALID_INDEX)
+    let num_faces = conn.num_faces.to_u64()
+    let f: u64 = 0
+    while f < num_faces {
+        let k: u64 = 0
+        while k < 3u64 {
+            let c = (f * 3u64 + k).to_u32()
+            let pid = conn.indices[c.to_u64()]
+            let vid = mesh_vertex(conn, use_attr, att_idx, c)
+            if vid == INVALID_INDEX || vid.to_u64() >= vert_to_entry.len() {
+                fail Error.new("attribute mapping: invalid vertex at corner ${c}")
+            }
+            let entry = vert_to_entry[vid.to_u64()]
+            if pid.to_u64() >= num_points || entry.to_u64() >= num_points {
+                fail Error.new("attribute mapping: index out of range (pid=${pid}, entry=${entry}, num_points=${num_points})")
+            }
+            map[pid.to_u64()] = entry
+            k = k + 1
+        }
+        f = f + 1
+    }
+    map
+}
+
+// --- Public entry point ---
+
+pub fn decode_attributes_budgeted(
+    data: [u8],
+    mut b: Buf,
+    conn: DecodedConnectivity,
+    limits: Limits,
+    mut budget: WorkingBudget,
+) -> Vec<Attribute> fails { Error } {
+    let num_decoders = buf_read_u8(data, mut b)?.to_u64()
+    if num_decoders > limits.max_attributes.to_u64() {
+        fail Error.new("decode_attributes: num_decoders ${num_decoders} exceeds max_attributes ${limits.max_attributes}")
+    }
+
+    // Step 1: Create attribute decoders (read edgebreaker decoder routing headers).
+    let decoders: Vec<DecHeader> = Vec.with_capacity<DecHeader>(num_decoders)
+    let pos_dec_used = false
+    let attr_data_used = Vec.filled<bool>(conn.num_attr_data.to_u64(), false)
+    let di: u64 = 0
+    while di < num_decoders {
+        if conn.is_sequential {
+            decoders.push(DecHeader {
+                att_data_id: -1i8,
+                dec_type: ATT_DEC_VERTEX,
+                trav_method: ATT_TRAV_DEPTH_FIRST,
+                attr_start: 0,
+                attr_count: 0,
+            })
+        } else {
+            let att_data_id = buf_read_i8(data, mut b)?
+            let dec_type = buf_read_u8(data, mut b)?
+            let trav_method = buf_read_u8(data, mut b)?
+            if att_data_id < -1i8 || (att_data_id >= 0i8 && att_data_id.to_u64() >= conn.num_attr_data.to_u64()) {
+                fail Error.new("decode_attributes: invalid att_data_id ${att_data_id}")
+            }
+            if att_data_id >= 0i8 {
+                let idx = att_data_id.to_u64()
+                if attr_data_used[idx] {
+                    fail Error.new("decode_attributes: duplicate att_data_id ${att_data_id}")
+                }
+                attr_data_used[idx] = true
+            } else {
+                if pos_dec_used {
+                    fail Error.new("decode_attributes: duplicate position attribute decoder")
+                }
+                pos_dec_used = true
+            }
+            if dec_type != ATT_DEC_VERTEX && dec_type != ATT_DEC_CORNER {
+                fail Error.new("decode_attributes: invalid decoder_type ${dec_type}")
+            }
+            if trav_method != ATT_TRAV_DEPTH_FIRST && trav_method != ATT_TRAV_PREDICTION_DEGREE {
+                fail Error.new("decode_attributes: invalid traversal_method ${trav_method}")
+            }
+            if dec_type == ATT_DEC_CORNER {
+                if trav_method != ATT_TRAV_DEPTH_FIRST {
+                    fail Error.new("decode_attributes: corner decoder requires DEPTH_FIRST traversal")
+                }
+                if att_data_id < 0i8 {
+                    fail Error.new("decode_attributes: corner decoder requires att_data_id >= 0")
+                }
+                if att_data_id.to_u64() >= conn.attr_tables.len() {
+                    fail Error.new("decode_attributes: missing attr_table for att_data_id ${att_data_id}")
+                }
+            }
+            decoders.push(DecHeader {
+                att_data_id,
+                dec_type,
+                trav_method,
+                attr_start: 0,
+                attr_count: 0,
+            })
+        }
+        di = di + 1
+    }
+
+    // Step 2: Decode attribute descriptors + sequential decoder type IDs for each decoder.
+    let attrs: Vec<AttrDesc> = Vec.new<AttrDesc>()
+    let has_first_pos = false
+    let first_pos_idx: u64 = 0
+    let total_out_bytes: u64 = 0
+
+    let dj: u64 = 0
+    while dj < num_decoders {
+        let num_attrs = decode_varint_u32(data, mut b)?.to_u64()
+        if num_attrs == 0 {
+            fail Error.new("decode_attributes: decoder ${dj} has 0 attributes")
+        }
+        if attrs.len() + num_attrs > limits.max_attributes.to_u64() {
+            fail Error.new("decode_attributes: total attributes exceeds max_attributes ${limits.max_attributes}")
+        }
+        let rem = if b.pos <= data.len() { data.len() - b.pos } else { 0u64 }
+        if num_attrs > rem {
+            fail Error.new("decode_attributes: num_attrs ${num_attrs} exceeds remaining bytes ${rem}")
+        }
+        let start = attrs.len()
+        let ai: u64 = 0
+        while ai < num_attrs {
+            let att_type = buf_read_u8(data, mut b)?
+            let data_type = buf_read_u8(data, mut b)?
+            let num_components = buf_read_u8(data, mut b)?
+            let normalized_byte = buf_read_u8(data, mut b)?
+            if att_type > ATT_TYPE_GENERIC {
+                fail Error.new("decode_attributes: invalid att_type ${att_type}")
+            }
+            let elem_size = data_type_size(data_type)
+            if elem_size == 0 {
+                fail Error.new("decode_attributes: unsupported data_type ${data_type}")
+            }
+            if num_components == 0 {
+                fail Error.new("decode_attributes: num_components must be > 0")
+            }
+            let stride64 = match checked_mul_u64(num_components.to_u64(), elem_size.to_u64()) {
+                .Some(v) if v <= u32.MAX.to_u64() => v,
+                _ => fail Error.new("decode_attributes: byte_stride overflow"),
+            }
+            let attr_out_bytes = match checked_mul_u64(conn.num_points.to_u64(), stride64) {
+                .Some(v) => v,
+                .None => fail Error.new("decode_attributes: output byte size overflow"),
+            }
+            if attr_out_bytes > limits.max_output_bytes - total_out_bytes {
+                fail Error.new("decode_attributes: output size exceeds max_output_bytes ${limits.max_output_bytes}")
+            }
+            total_out_bytes = total_out_bytes + attr_out_bytes
+
+            let unique_id = decode_varint_u32(data, mut b)?
+            if !has_first_pos && att_type == ATT_TYPE_POSITION {
+                has_first_pos = true
+                first_pos_idx = attrs.len()
+            }
+            attrs.push(AttrDesc {
+                unique_id,
+                att_type,
+                data_type,
+                num_components,
+                normalized: normalized_byte > 0u8,
+                seq_dec_type: 0u8,
+                byte_stride: stride64.to_u32(),
+            })
+            ai = ai + 1
+        }
+
+        let ti: u64 = 0
+        while ti < num_attrs {
+            let seq_dec = buf_read_u8(data, mut b)?
+            let idx = start + ti
+            let desc = attrs[idx]
+            if seq_dec == SEQ_DEC_GENERIC {
+                // Accepts any valid data_type.
+            } else if seq_dec == SEQ_DEC_INTEGER {
+                if desc.data_type == DT_FLOAT32 {
+                    fail Error.new("decode_attributes: integer decoder cannot decode DT_FLOAT32")
+                }
+            } else if seq_dec == SEQ_DEC_QUANTIZATION {
+                if desc.data_type != DT_FLOAT32 {
+                    fail Error.new("decode_attributes: quantization decoder requires DT_FLOAT32")
+                }
+            } else if seq_dec == SEQ_DEC_NORMALS {
+                if desc.data_type != DT_FLOAT32 || desc.num_components != 3u8 {
+                    fail Error.new("decode_attributes: normal decoder requires 3-component DT_FLOAT32")
+                }
+            } else {
+                fail Error.new("decode_attributes: unknown sequential decoder type ${seq_dec}")
+            }
+            attrs[idx] = AttrDesc { seq_dec_type: seq_dec, ..desc }
+            ti = ti + 1
+        }
+
+        let dh = decoders[dj]
+        decoders[dj] = DecHeader { attr_start: start, attr_count: num_attrs, ..dh }
+        dj = dj + 1
+    }
+
+    // Step 3: Decode each decoder in order with 3-phase execution:
+    //   Phase 1: DecodePortableAttribute (all attrs in decoder)
+    //   Phase 2: DecodeDataNeededByPortableTransform (all attrs in decoder)
+    //   Phase 3: TransformAttributeToOriginalFormat (all attrs in decoder)
+    let out_attrs: Vec<Attribute> = Vec.with_capacity<Attribute>(attrs.len())
+    let pos_ready = false
+    let pos_valid = false
+    let pos_portable: Vec<i32> = Vec.new<i32>()
+    let pos_point_to_entry: Vec<u32> = Vec.new<u32>()
+
+    let dk: u64 = 0
+    while dk < num_decoders {
+        let dec = decoders[dk]
+        let use_attr = !conn.is_sequential && dec.dec_type == ATT_DEC_CORNER
+        let att_idx: u64 = if dec.att_data_id >= 0i8 { dec.att_data_id.to_u64() } else { 0u64 }
+
+        let entry_to_corner: Vec<u32> = Vec.new<u32>()
+        let vert_to_entry: Vec<u32> = Vec.new<u32>()
+        let entry_to_point: Vec<u32> = Vec.new<u32>()
+        let point_to_entry: Vec<u32> = Vec.new<u32>()
+        let num_entries: u64 = 0
+
+        if conn.is_sequential {
+            num_entries = conn.num_points.to_u64()
+            budget_charge_mul(mut budget, num_entries, 8u64, "attribute sequential point maps")?
+            entry_to_point = Vec.with_capacity<u32>(num_entries)
+            point_to_entry = Vec.with_capacity<u32>(num_entries)
+            let p: u64 = 0
+            while p < num_entries {
+                entry_to_point.push(p.to_u32())
+                point_to_entry.push(p.to_u32())
+                p = p + 1
+            }
+        } else {
+            let trav = if dec.dec_type == ATT_DEC_VERTEX {
+                compute_vertex_traversal(conn, dec.att_data_id, dec.trav_method)?
+            } else {
+                compute_corner_traversal(conn, dec.att_data_id, dec.trav_method)?
+            }
+            num_entries = trav.entry_to_corner.len()
+            budget_charge_mul(mut budget, num_entries, 8u64, "attribute traversal maps")?
+            budget_charge_mul(mut budget, trav.vert_to_entry.len(), 4u64, "attribute vert_to_entry")?
+            budget_charge_mul(mut budget, conn.num_points.to_u64(), 4u64, "attribute point_to_entry")?
+            entry_to_point = Vec.with_capacity<u32>(num_entries)
+            let ei: u64 = 0
+            while ei < num_entries {
+                let c = trav.entry_to_corner[ei]
+                if c.to_u64() >= conn.indices.len() {
+                    fail Error.new("decode_attributes: traversal corner ${c} out of bounds")
+                }
+                entry_to_point.push(conn.indices[c.to_u64()])
+                ei = ei + 1
+            }
+            point_to_entry = build_point_to_entry_map(conn, use_attr, att_idx, trav.vert_to_entry.view_of())?
+            entry_to_corner = move trav.entry_to_corner
+            vert_to_entry = move trav.vert_to_entry
+        }
+        let trav_bytes = entry_to_point.len() * 4u64
+            + point_to_entry.len() * 4u64
+            + entry_to_corner.len() * 4u64
+            + vert_to_entry.len() * 4u64
+
+        // Phase 1: Decode portable values for every attribute in this decoder.
+        let portables: Vec<AttrPortable> = Vec.with_capacity<AttrPortable>(dec.attr_count)
+        let j1: u64 = 0
+        while j1 < dec.attr_count {
+            let gidx = dec.attr_start + j1
+            let desc = attrs[gidx]
+            let ap = decode_portable_attr(
+                data,
+                mut b,
+                desc,
+                conn,
+                use_attr,
+                att_idx,
+                num_entries,
+                entry_to_corner.view_of(),
+                vert_to_entry.view_of(),
+                entry_to_point.view_of(),
+                has_first_pos,
+                pos_ready,
+                pos_valid,
+                pos_point_to_entry.view_of(),
+                pos_portable.view_of(),
+                limits,
+                mut budget,
+            )?
+            if has_first_pos && gidx == first_pos_idx {
+                pos_ready = true
+                if ap.has_portable && ap.portable_nc == 3u8 && desc.seq_dec_type != SEQ_DEC_NORMALS {
+                    pos_valid = true
+                    if !conn.is_sequential && (dk + 1u64 < num_decoders || j1 + 1u64 < dec.attr_count) {
+                        budget_charge_mul(mut budget, ap.portable_data.len(), 4u64, "parent position portable cache")?
+                        budget_charge_mul(mut budget, point_to_entry.len(), 4u64, "parent position point map cache")?
+                        pos_portable = ap.portable_data.clone()
+                        pos_point_to_entry = point_to_entry.clone()
+                    }
+                }
+            }
+            portables.push(move ap)
+            j1 = j1 + 1
+        }
+
+        // Phase 2: Decode data needed by portable transforms for every attribute in this decoder.
+        let j2: u64 = 0
+        while j2 < dec.attr_count {
+            let desc = attrs[dec.attr_start + j2]
+            let ap = try {
+                std.Vec.replace<AttrPortable>(mut portables, j2, attr_portable_empty())?
+            } catch {
+                _ => fail Error.new("decode_attributes: portable slot out of range"),
+            }
+            decode_portable_transform_data(data, mut b, desc, mut ap)?
+            let _ = try {
+                std.Vec.replace<AttrPortable>(mut portables, j2, move ap)?
+            } catch {
+                _ => fail Error.new("decode_attributes: portable slot out of range"),
+            }
+            j2 = j2 + 1
+        }
+
+        // Phase 3: Materialize tightly packed per-point output attributes.
+        let j3: u64 = 0
+        while j3 < dec.attr_count {
+            let desc = attrs[dec.attr_start + j3]
+            let ap = try {
+                std.Vec.replace<AttrPortable>(mut portables, j3, attr_portable_empty())?
+            } catch {
+                _ => fail Error.new("decode_attributes: portable slot out of range"),
+            }
+            let ap_bytes = ap.raw_data.len() + ap.portable_data.len() * 4u64
+            let att = materialize_attribute(
+                desc,
+                ap,
+                conn.num_points.to_u64(),
+                num_entries,
+                point_to_entry.view_of(),
+            )?
+            budget_release(mut budget, ap_bytes)
+            out_attrs.push(move att)
+            j3 = j3 + 1
+        }
+
+        budget_release(mut budget, trav_bytes)
+        dk = dk + 1
+    }
+
+    budget_release(mut budget, pos_portable.len() * 4u64 + pos_point_to_entry.len() * 4u64)
+    out_attrs
+}
+
+pub fn decode_attributes(
+    data: [u8],
+    mut b: Buf,
+    conn: DecodedConnectivity,
+    limits: Limits,
+) -> Vec<Attribute> fails { Error } {
+    let budget = WorkingBudget.new(limits.max_output_bytes)
+    decode_attributes_budgeted(data, mut b, conn, limits, mut budget)?
+}

@@ -1,0 +1,197 @@
+namespace draco
+
+// Pure-Blood Draco v2.2 byte cursor, header parser, varints, zig-zag, and raw LSB-first bit reader.
+// Matches unmodified google/draco@1.5.7 (decoder_buffer.cc, varint_decoding.h, bit_utils.h, point_cloud_decoder.cc).
+
+pub fn buf_new(pos: u64) -> Buf {
+    Buf { pos }
+}
+
+pub fn buf_skip(data: [u8], mut b: Buf, n: u64) -> u64 fails { Error } {
+    let start = b.pos
+    if start > data.len() || n > data.len() - start {
+        fail Error.new("unexpected EOF")
+    }
+    b.pos = start + n
+    start
+}
+
+pub fn buf_read_u8(data: [u8], mut b: Buf) -> u8 fails { Error } {
+    let off = buf_skip(data, mut b, 1)?
+    data[off]
+}
+
+pub fn buf_read_i8(data: [u8], mut b: Buf) -> i8 fails { Error } {
+    buf_read_u8(data, mut b)?.to_i8()
+}
+
+pub fn buf_read_u16_le(data: [u8], mut b: Buf) -> u16 fails { Error } {
+    let off = buf_skip(data, mut b, 2)?
+    std.bytes.load_u16_le(data, off)
+}
+
+pub fn buf_read_u32_le(data: [u8], mut b: Buf) -> u32 fails { Error } {
+    let off = buf_skip(data, mut b, 4)?
+    std.bytes.load_u32_le(data, off)
+}
+
+pub fn buf_read_i32_le(data: [u8], mut b: Buf) -> i32 fails { Error } {
+    let off = buf_skip(data, mut b, 4)?
+    std.bytes.load_i32_le(data, off)
+}
+
+pub fn buf_read_f32_le(data: [u8], mut b: Buf) -> f32 fails { Error } {
+    std.f32.from_bits(buf_read_u32_le(data, mut b)?)
+}
+
+priv fn decode_varint_bounded(
+    data: [u8],
+    mut b: Buf,
+    max_depth: u64,
+    max_shift_in: u64,
+) -> u64 fails { Error } {
+    // Iterative equivalent of DecodeVarintUnsigned(depth=1..=max_depth) from varint_decoding.h.
+    let chunks = [0u8; 10]
+    let count: u64 = 0
+    while true {
+        if count >= max_depth {
+            fail Error.new("varint exceeds max depth")
+        }
+        let byte = buf_read_u8(data, mut b)?
+        chunks[count] = byte
+        count = count + 1
+        if (byte & 0x80) == 0 {
+            break
+        }
+    }
+    let idx = count - 1
+    let val = chunks[idx].to_u64()
+    while idx > 0 {
+        idx = idx - 1
+        if val > max_shift_in {
+            fail Error.new("varint overflow")
+        }
+        val = (val << 7) | (chunks[idx] & 0x7F).to_u64()
+    }
+    val
+}
+
+pub fn decode_varint_u32(data: [u8], mut b: Buf) -> u32 fails { Error } {
+    // sizeof(uint32_t) + 1 + (sizeof(uint32_t) >> 3) == 5.
+    let v = decode_varint_bounded(data, mut b, 5u64, 0xFFFFFFFFu64 >> 7)?
+    v.to_u32()
+}
+
+pub fn decode_varint_u64(data: [u8], mut b: Buf) -> u64 fails { Error } {
+    // sizeof(uint64_t) + 1 + (sizeof(uint64_t) >> 3) == 10.
+    decode_varint_bounded(data, mut b, 10u64, std.u64.MAX >> 7)?
+}
+
+pub fn sym_to_i32(u: u32) -> i32 {
+    let half = (u >> 1).to_i32()
+    if (u & 1) == 0 {
+        half
+    } else {
+        -half - 1
+    }
+}
+
+pub fn parse_header(data: [u8], mut b: Buf) -> Header fails { Error } {
+    let off = buf_skip(data, mut b, 5)?
+    // Magic "DRACO" (ASCII 68, 82, 65, 67, 79).
+    if data[off] != 68 || data[off + 1] != 82 || data[off + 2] != 65 || data[off + 3] != 67 || data[off + 4] != 79 {
+        fail Error.new("invalid Draco magic header")
+    }
+    let major = buf_read_u8(data, mut b)?
+    let minor = buf_read_u8(data, mut b)?
+    let encoder_type = buf_read_u8(data, mut b)?
+    let encoder_method = buf_read_u8(data, mut b)?
+    let flags = buf_read_u16_le(data, mut b)?
+    if major != 2 || minor != 2 {
+        fail Error.new("unsupported Draco bitstream version ${major}.${minor}; expected 2.2")
+    }
+    if encoder_type != ENC_TYPE_TRIANGULAR_MESH {
+        fail Error.new("unsupported Draco encoder_type ${encoder_type}; expected triangular mesh")
+    }
+    if encoder_method != ENC_METHOD_SEQUENTIAL && encoder_method != ENC_METHOD_EDGEBREAKER {
+        fail Error.new("unsupported Draco encoder_method ${encoder_method}")
+    }
+    if (flags & HEADER_FLAG_METADATA) != 0 {
+        fail Error.new("Draco metadata flag is not supported")
+    }
+    Header { major, minor, encoder_type, encoder_method, flags }
+}
+
+pub fn rbr_start(data: [u8], mut b: Buf, decode_size: bool) -> RawBitReader fails { Error } {
+    if b.pos > data.len() {
+        fail Error.new("bit reader start offset past end of input")
+    }
+    let end_byte = if decode_size {
+        // Draco v2.2 StartBitDecoding(true) reads uint64_t total_size via varint.
+        let total_size = decode_varint_u64(data, mut b)?
+        if b.pos > data.len() || total_size > data.len() - b.pos {
+            fail Error.new("bit buffer size exceeds remaining input")
+        }
+        b.pos + total_size
+    } else {
+        data.len()
+    }
+    RawBitReader {
+        bit_pos: 0u64,
+        end_byte,
+        start_byte: b.pos,
+    }
+}
+
+pub fn rbr_get_lsb32(data: [u8], mut r: RawBitReader, nbits: u32) -> u32 fails { Error } {
+    if nbits > 32 {
+        fail Error.new("rbr_get_lsb32: nbits ${nbits} exceeds 32")
+    }
+    if nbits == 0 {
+        return 0u32
+    }
+    if r.start_byte > r.end_byte || r.end_byte > data.len() {
+        fail Error.new("rbr_get_lsb32: invalid bit reader bounds")
+    }
+    let avail_bytes = r.end_byte - r.start_byte
+    let last_offset = nbits.to_u64() - 1
+    if r.bit_pos > std.u64.MAX - last_offset - 1 {
+        fail Error.new("rbr_get_lsb32: bit position overflow")
+    }
+    if ((r.bit_pos + last_offset) >> 3) >= avail_bytes {
+        fail Error.new("rbr_get_lsb32: unexpected EOF in bit stream")
+    }
+    let out: u32 = 0
+    let done: u32 = 0
+    let bit_pos = r.bit_pos
+    while done < nbits {
+        let byte_idx = r.start_byte + (bit_pos >> 3)
+        let bit_off = (bit_pos & 7).to_u32()
+        let take = std.num.min(nbits - done, 8u32 - bit_off)
+        let mask = (1u32 << take) - 1u32
+        let chunk = (data[byte_idx].to_u32() >> bit_off) & mask
+        out = out | (chunk << done)
+        bit_pos = bit_pos + take.to_u64()
+        done = done + take
+    }
+    r.bit_pos = bit_pos
+    out
+}
+
+pub fn rbr_get_bit(data: [u8], mut r: RawBitReader) -> u32 fails { Error } {
+    if r.start_byte > r.end_byte || r.end_byte > data.len() {
+        fail Error.new("rbr_get_bit: invalid bit reader bounds")
+    }
+    let byte_off = r.bit_pos >> 3
+    if byte_off >= r.end_byte - r.start_byte {
+        fail Error.new("rbr_get_bit: unexpected EOF in bit stream")
+    }
+    let bit_shift = (r.bit_pos & 7).to_u32()
+    let bit = (data[r.start_byte + byte_off].to_u32() >> bit_shift) & 1u32
+    r.bit_pos = r.bit_pos + 1
+    bit
+}
+
+pub fn rbr_finish(r: RawBitReader, mut b: Buf) {
+    b.pos = r.end_byte
+}

@@ -1,0 +1,596 @@
+namespace draco
+
+// Unit tests for bitstream.blood and rans.blood.
+// Includes independent test-only Draco v2.2 encoders mirroring ans.h / rans_bit_encoder.cc / rans_symbol_encoder.h.
+
+priv fn t_push_varint_u64(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while true {
+        let byte = (v & 0x7F).to_u8()
+        v = v >> 7
+        if v == 0 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80)
+    }
+}
+
+priv fn t_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn t_push_u24_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+}
+
+priv fn t_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn t_write_tail_state(mut buf: Vec<u8>, state: u32, l_base: u32, allow_4b: bool) {
+    let s = state - l_base
+    if s < (1u32 << 6) {
+        buf.push(s.to_u8())
+    } else if s < (1u32 << 14) {
+        t_push_u16_le(mut buf, ((1u32 << 14) + s).to_u16())
+    } else if s < (1u32 << 22) {
+        t_push_u24_le(mut buf, (2u32 << 22) + s)
+    } else {
+        assert allow_4b
+        t_push_u32_le(mut buf, (3u32 << 30) + s)
+    }
+}
+
+priv fn t_encode_rans_bits(bits: [u32], prob_zero: u8) -> Vec<u8> {
+    let p0 = prob_zero.to_u32()
+    let p = 256u32 - p0
+    let state: u32 = 4096
+    let raw = Vec.new<u8>()
+    let i = bits.len()
+    while i > 0 {
+        i = i - 1
+        let val = bits[i]
+        let l_s = if val != 0 { p } else { p0 }
+        let threshold = 4096u32 * l_s
+        if state >= threshold {
+            raw.push((state & 0xFF).to_u8())
+            state = state >> 8
+        }
+        let quot = state / l_s
+        let rem = state % l_s
+        state = quot * 256u32 + rem + (if val != 0 { 0u32 } else { p })
+    }
+    t_write_tail_state(mut raw, state, 4096u32, false)
+    let out = Vec.new<u8>()
+    out.push(prob_zero)
+    t_push_varint_u64(mut out, raw.len())
+    for byte in raw {
+        out.push(byte)
+    }
+    out
+}
+
+priv fn t_encode_prob_table(mut out: Vec<u8>, probs: [u32]) {
+    t_push_varint_u64(mut out, probs.len())
+    let i: u64 = 0
+    while i < probs.len() {
+        let prob = probs[i]
+        if prob == 0 {
+            let offset: u64 = 0
+            while offset < 63 && i + offset + 1 < probs.len() && probs[i + offset + 1] == 0 {
+                offset = offset + 1
+            }
+            out.push(((offset << 2) | 3).to_u8())
+            i = i + offset + 1
+        } else {
+            let extra: u32 = 0
+            if prob >= (1u32 << 6) {
+                extra = extra + 1
+                if prob >= (1u32 << 14) {
+                    extra = extra + 1
+                }
+            }
+            out.push((((prob << 2) | extra) & 0xFF).to_u8())
+            let k: u32 = 0
+            while k < extra {
+                out.push(((prob >> (8u32 * (k + 1u32) - 2u32)) & 0xFF).to_u8())
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+}
+
+priv fn t_encode_rans_symbols_raw(syms: [u32], probs: [u32], mbl: u32) -> Vec<u8> {
+    let pb = std.num.clamp((3u32 * mbl) / 2u32, 12u32, 20u32)
+    let rans_precision: u32 = 1u32 << pb
+    let l_base: u32 = rans_precision << 2
+    let cums = Vec.filled<u32>(probs.len(), 0u32)
+    let cum: u32 = 0
+    let ci: u64 = 0
+    while ci < probs.len() {
+        cums[ci] = cum
+        cum = cum + probs[ci]
+        ci = ci + 1
+    }
+    assert cum == rans_precision
+
+    let raw = Vec.new<u8>()
+    let state = l_base
+    let i = syms.len()
+    while i > 0 {
+        i = i - 1
+        let s = syms[i].to_u64()
+        let p = probs[s]
+        let threshold = 1024u32 * p
+        while state >= threshold {
+            raw.push((state & 0xFF).to_u8())
+            state = state >> 8
+        }
+        state = (state / p) * rans_precision + (state % p) + cums[s]
+    }
+    t_write_tail_state(mut raw, state, l_base, true)
+
+    let out = Vec.new<u8>()
+    t_encode_prob_table(mut out, probs)
+    t_push_varint_u64(mut out, raw.len())
+    for byte in raw {
+        out.push(byte)
+    }
+    out
+}
+
+priv fn t_make_header(major: u8, minor: u8, enc_type: u8, enc_method: u8, flags: u16) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    v.push(68) // 'D'
+    v.push(82) // 'R'
+    v.push(65) // 'A'
+    v.push(67) // 'C'
+    v.push(79) // 'O'
+    v.push(major)
+    v.push(minor)
+    v.push(enc_type)
+    v.push(enc_method)
+    t_push_u16_le(mut v, flags)
+    v
+}
+
+priv fn t_push_lsb_bits(mut dst: Vec<u8>, mut bit_pos: u64, value: u32, nbits: u32) {
+    let k: u32 = 0
+    while k < nbits {
+        let byte_idx = bit_pos >> 3
+        let shift = (bit_pos & 7).to_u8()
+        while byte_idx >= dst.len() {
+            dst.push(0)
+        }
+        if ((value >> k) & 1u32) != 0 {
+            dst[byte_idx] = dst[byte_idx] | (1u8 << shift)
+        }
+        bit_pos = bit_pos + 1
+        k = k + 1
+    }
+}
+
+test "draco header parse and reject" {
+    let h0_bytes = t_make_header(2, 2, ENC_TYPE_TRIANGULAR_MESH, ENC_METHOD_SEQUENTIAL, 0)
+    let b = buf_new(0)
+    let h0 = parse_header(h0_bytes, mut b)?
+    assert h0.major == 2
+    assert h0.minor == 2
+    assert h0.encoder_type == ENC_TYPE_TRIANGULAR_MESH
+    assert h0.encoder_method == ENC_METHOD_SEQUENTIAL
+    assert h0.flags == 0
+    assert b.pos == 11
+
+    let h1_bytes = t_make_header(2, 2, ENC_TYPE_TRIANGULAR_MESH, ENC_METHOD_EDGEBREAKER, 0)
+    let b1 = buf_new(0)
+    let h1 = parse_header(h1_bytes, mut b1)?
+    assert h1.encoder_method == ENC_METHOD_EDGEBREAKER
+
+    // Bad magic
+    let bad_magic = t_make_header(2, 2, ENC_TYPE_TRIANGULAR_MESH, ENC_METHOD_EDGEBREAKER, 0)
+    bad_magic[0] = 88
+    assert !(try { let _ = parse_header(bad_magic, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // Wrong version
+    let bad_ver = t_make_header(2, 1, ENC_TYPE_TRIANGULAR_MESH, ENC_METHOD_EDGEBREAKER, 0)
+    assert !(try { let _ = parse_header(bad_ver, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // Point cloud rejected
+    let bad_type = t_make_header(2, 2, ENC_TYPE_POINT_CLOUD, ENC_METHOD_EDGEBREAKER, 0)
+    assert !(try { let _ = parse_header(bad_type, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // Unknown encoder method
+    let bad_method = t_make_header(2, 2, ENC_TYPE_TRIANGULAR_MESH, 2, 0)
+    assert !(try { let _ = parse_header(bad_method, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // Metadata flag rejected
+    let meta = t_make_header(2, 2, ENC_TYPE_TRIANGULAR_MESH, ENC_METHOD_EDGEBREAKER, HEADER_FLAG_METADATA)
+    let meta_msg = try {
+        let _ = parse_header(meta, mut buf_new(0))?
+        ""
+    } catch {
+        Error { message } => message,
+    }
+    assert meta_msg.contains("metadata")
+
+    // Truncated header
+    let trunc = h0_bytes.slice(0, 10)
+    assert !(try { let _ = parse_header(trunc, mut buf_new(0))?; true } catch { Error { .. } => false })
+}
+
+test "draco buf primitives" {
+    let data = Vec.new<u8>()
+    data.push(0xFF)
+    data.push(0x34)
+    data.push(0x12)
+    t_push_u32_le(mut data, 0x89ABCDEFu32)
+    t_push_u32_le(mut data, std.f32.to_bits(3.5f32))
+    let b = buf_new(0)
+    assert buf_read_i8(data, mut b)? == -1i8
+    assert buf_read_u16_le(data, mut b)? == 0x1234u16
+    assert buf_read_i32_le(data, mut b)? == 0x89ABCDEFu32.to_i32()
+    assert buf_read_f32_le(data, mut b)? == 3.5f32
+    assert b.pos == data.len()
+    assert !(try { let _ = buf_read_u8(data, mut b)?; true } catch { Error { .. } => false })
+    assert !(try { let _ = buf_skip(data, mut buf_new(0), std.u64.MAX)?; true } catch { Error { .. } => false })
+}
+
+test "draco varints and overflow" {
+    let v = Vec.new<u8>()
+    t_push_varint_u64(mut v, 0u64)
+    t_push_varint_u64(mut v, 127u64)
+    t_push_varint_u64(mut v, 128u64)
+    t_push_varint_u64(mut v, 300u64)
+    t_push_varint_u64(mut v, 0xFFFFFFFFu64)
+    t_push_varint_u64(mut v, std.u64.MAX)
+
+    let b = buf_new(0)
+    assert decode_varint_u32(v, mut b)? == 0u32
+    assert decode_varint_u32(v, mut b)? == 127u32
+    assert decode_varint_u32(v, mut b)? == 128u32
+    assert decode_varint_u32(v, mut b)? == 300u32
+    assert decode_varint_u32(v, mut b)? == 0xFFFFFFFFu32
+    assert decode_varint_u64(v, mut b)? == std.u64.MAX
+    assert b.pos == v.len()
+
+    // u32 overflow: 5th byte 0x10 encodes 2^32.
+    let ov32 = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x10u8]
+    assert !(try { let _ = decode_varint_u32(ov32, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // u32 exceeds max depth (5 continuation bytes).
+    let deep32 = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+    assert !(try { let _ = decode_varint_u32(deep32, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // u64 overflow: 10th byte 0x02 encodes 2^64.
+    let ov64 = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8]
+    assert !(try { let _ = decode_varint_u64(ov64, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // Truncated continuation byte.
+    let trunc = [0x81u8, 0x82u8]
+    assert !(try { let _ = decode_varint_u64(trunc, mut buf_new(0))?; true } catch { Error { .. } => false })
+}
+
+test "draco zigzag sym_to_i32" {
+    assert sym_to_i32(0u32) == 0i32
+    assert sym_to_i32(1u32) == -1i32
+    assert sym_to_i32(2u32) == 1i32
+    assert sym_to_i32(3u32) == -2i32
+    assert sym_to_i32(0xFFFFFFFEu32) == 2147483647i32
+    assert sym_to_i32(0xFFFFFFFFu32) == -2147483648i32
+}
+
+test "draco raw bit reader LSB-first and EOF guard" {
+    // 0b1011_0100, 0b0000_1101, 0x11, 0x22, 0x33, 0x44
+    let payload = [0xB4u8, 0x0Du8, 0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    let framed = Vec.new<u8>()
+    t_push_varint_u64(mut framed, payload.len())
+    for byte in payload {
+        framed.push(byte)
+    }
+    framed.push(0xAAu8) // trailing byte after bit buffer
+
+    let b = buf_new(0)
+    let r = rbr_start(framed, mut b, true)?
+    assert rbr_get_bit(framed, mut r)? == 0u32
+    assert rbr_get_bit(framed, mut r)? == 0u32
+    assert rbr_get_lsb32(framed, mut r, 10u32)? == 0b11_0110_1101u32
+    assert rbr_get_lsb32(framed, mut r, 0u32)? == 0u32
+    assert rbr_get_lsb32(framed, mut r, 4u32)? == 0u32
+    assert rbr_get_lsb32(framed, mut r, 32u32)? == 0x44332211u32
+    // EOF guard: no more bits inside the 6-byte framed buffer.
+    assert !(try { let _ = rbr_get_bit(framed, mut r)?; true } catch { Error { .. } => false })
+    assert !(try { let _ = rbr_get_lsb32(framed, mut r, 33u32)?; true } catch { Error { .. } => false })
+    rbr_finish(r, mut b)
+    assert buf_read_u8(framed, mut b)? == 0xAAu8
+
+    // Framed size larger than input must fail.
+    let bad_len = [0x09u8, 0x00u8]
+    assert !(try { let _ = rbr_start(bad_len, mut buf_new(0), true)?; true } catch { Error { .. } => false })
+
+    // 32-bit read crossing 5 bytes (bit_pos = 3, nbits = 32).
+    let five = Vec.new<u8>()
+    let fbp: u64 = 0
+    t_push_lsb_bits(mut five, mut fbp, 0b101u32, 3u32)
+    t_push_lsb_bits(mut five, mut fbp, 0xDEADBEEFu32, 32u32)
+    let bf = buf_new(0)
+    let rf = rbr_start(five, mut bf, false)?
+    assert rbr_get_lsb32(five, mut rf, 3u32)? == 0b101u32
+    assert rbr_get_lsb32(five, mut rf, 32u32)? == 0xDEADBEEFu32
+    assert rf.bit_pos == 35
+}
+
+test "draco RAnsBitDecoder round-trip and crafted rejections" {
+    let bits = [1u32, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 0, 0, 1]
+    let encoded_50 = t_encode_rans_bits(bits, 128u8)
+    let b = buf_new(0)
+    let d = rans_bit_start(encoded_50, mut b)?
+    assert b.pos == encoded_50.len()
+    for expected in bits {
+        assert rans_bit_next(encoded_50, mut d)? == expected
+    }
+
+    // Skewed prob_zero = 255 (common in corpus) + MSB-first DecodeLeastSignificantBits32.
+    let skewed = [0u32, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0]
+    let enc_skew = t_encode_rans_bits(skewed, 255u8)
+    let d2 = rans_bit_start(enc_skew, mut buf_new(0))?
+    let word = rans_bit_get_lsb32(enc_skew, mut d2, 16u32)?
+    assert word == 0b0001_0000_0110_0000u32
+
+    // Skewed prob_zero = 1.
+    let enc_one = t_encode_rans_bits(skewed, 1u8)
+    let d3 = rans_bit_start(enc_one, mut buf_new(0))?
+    assert rans_bit_get_lsb32(enc_one, mut d3, 16u32)? == 0b0001_0000_0110_0000u32
+
+    // Crafted invalid prob_zero == 0.
+    let bad_p0 = [0u8, 1u8, 0u8]
+    assert !(try { let _ = rans_bit_start(bad_p0, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // Crafted tag 3 header (invalid for rABS).
+    let bad_tag = [128u8, 4u8, 0u8, 0u8, 0u8, 0xC0u8]
+    assert !(try { let _ = rans_bit_start(bad_tag, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // Crafted truncated 2-byte header (size_in_bytes == 1, tag == 1).
+    let bad_trunc = [128u8, 1u8, 0x40u8]
+    assert !(try { let _ = rans_bit_start(bad_trunc, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // Crafted size_in_bytes == 0.
+    let bad_zero_sz = [128u8, 0u8]
+    assert !(try { let _ = rans_bit_start(bad_zero_sz, mut buf_new(0))?; true } catch { Error { .. } => false })
+
+    // Crafted 3-byte tail header (tag == 2) round-trip and truncated 3-byte header rejection.
+    let bad_trunc3 = [128u8, 2u8, 0u8, 0x80u8]
+    assert !(try { let _ = rans_bit_start(bad_trunc3, mut buf_new(0))?; true } catch { Error { .. } => false })
+    // Out-of-range initial state: tag==2 with state = 0x3FFFFF -> + 4096 >= 4096 * 256.
+    let bad_state = [128u8, 3u8, 0xFFu8, 0xFFu8, 0xBFu8]
+    assert !(try { let _ = rans_bit_start(bad_state, mut buf_new(0))?; true } catch { Error { .. } => false })
+    // Valid 3-byte tail header (tag == 2): payload = 0x004000 (16384), state = 20480.
+    // With p0=128 (p=128): quot=80, rem=0 -> val=1, state=10240; next: quot=40, rem=0 -> val=1, state=5120.
+    let tag2_ok = [128u8, 3u8, 0x00u8, 0x40u8, 0x80u8]
+    let d_tag2 = rans_bit_start(tag2_ok, mut buf_new(0))?
+    assert rans_bit_next(tag2_ok, mut d_tag2)? == 1u32
+    assert rans_bit_next(tag2_ok, mut d_tag2)? == 1u32
+    // Truncated stream mid-decode (1 byte 0x00 -> state = 4096, offset = 0, p = 1 -> next state = 16 < 4096).
+    let trunc_bit = [255u8, 1u8, 0x00u8]
+    let dt = rans_bit_start(trunc_bit, mut buf_new(0))?
+    let first_bit = rans_bit_next(trunc_bit, mut dt)?
+    assert first_bit == 1u32
+    assert !(try { let _ = rans_bit_next(trunc_bit, mut dt)?; true } catch { Error { .. } => false })
+}
+
+test "draco RAnsSymbolDecoder raw and zero-run round-trip" {
+    let lim = Limits.default()
+    // Alphabet with long zero-run (> 64 zeros) testing token=3 run-length coding; mbl=8 -> pb=12, P=4096.
+    let probs = Vec.filled<u32>(70u64, 0u32)
+    probs[0] = 2048u32
+    probs[69] = 2048u32
+    let syms = [0u32, 69, 69, 0, 69, 0, 0, 0, 69, 69, 0, 69]
+    let raw_stream = t_encode_rans_symbols_raw(syms, probs, 8u32)
+
+    let b = buf_new(0)
+    let dec = rans_decode_symbols_raw(raw_stream, mut b, syms.len(), 8u32, lim)?
+    assert b.pos == raw_stream.len()
+    assert dec.len() == syms.len()
+    let i: u64 = 0
+    while i < syms.len() {
+        assert dec[i] == syms[i]
+        i = i + 1
+    }
+
+    // Wrap via decode_symbols RAW (scheme=1), using mbl=10 -> pb=15, P=32768 (forces 2-extra-byte prob encoding).
+    let probs10 = [20000u32, 0u32, 0u32, 12768u32]
+    let syms10 = [3u32, 0, 0, 3, 0, 3, 3, 0, 0, 0, 3]
+    let wrapped = Vec.new<u8>()
+    wrapped.push(1u8) // RAW
+    wrapped.push(10u8) // mbl
+    let inner = t_encode_rans_symbols_raw(syms10, probs10, 10u32)
+    for byte in inner {
+        wrapped.push(byte)
+    }
+    wrapped.push(0x55u8)
+    let bw = buf_new(0)
+    let dec10 = decode_symbols(wrapped, mut bw, syms10.len(), 1u32, lim)?
+    assert dec10.len() == syms10.len()
+    let j: u64 = 0
+    while j < syms10.len() {
+        assert dec10[j] == syms10[j]
+        j = j + 1
+    }
+    assert buf_read_u8(wrapped, mut bw)? == 0x55u8
+}
+
+test "draco decode_symbols TAGGED round-trip and crafted rejections" {
+    let lim = Limits.default()
+    // 3 tuples x 2 components = 6 values; tags = [0, 5, 16].
+    let tags = [0u32, 5u32, 16u32]
+    let tag_probs = Vec.filled<u32>(17u64, 0u32)
+    tag_probs[0] = 1024u32
+    tag_probs[5] = 2048u32
+    tag_probs[16] = 1024u32
+    let stream = Vec.new<u8>()
+    stream.push(0u8) // TAGGED
+    let tag_enc = t_encode_rans_symbols_raw(tags, tag_probs, 5u32)
+    for byte in tag_enc {
+        stream.push(byte)
+    }
+    let val_bits = Vec.new<u8>()
+    let bp: u64 = 0
+    // tuple 0 (0 bits): (0, 0)
+    // tuple 1 (5 bits): (19, 31)
+    t_push_lsb_bits(mut val_bits, mut bp, 19u32, 5u32)
+    t_push_lsb_bits(mut val_bits, mut bp, 31u32, 5u32)
+    // tuple 2 (16 bits): (0x1234, 0xBEEF)
+    t_push_lsb_bits(mut val_bits, mut bp, 0x1234u32, 16u32)
+    t_push_lsb_bits(mut val_bits, mut bp, 0xBEEFu32, 16u32)
+    for byte in val_bits {
+        stream.push(byte)
+    }
+    stream.push(0x77u8) // trailing byte right after ceil(42/8)=6 bytes
+
+    let b = buf_new(0)
+    let out = decode_symbols(stream, mut b, 6u64, 2u32, lim)?
+    assert out.len() == 6
+    assert out[0] == 0u32
+    assert out[1] == 0u32
+    assert out[2] == 19u32
+    assert out[3] == 31u32
+    assert out[4] == 0x1234u32
+    assert out[5] == 0xBEEFu32
+    assert buf_read_u8(stream, mut b)? == 0x77u8
+
+    // Crafted: num_values not divisible by num_components in TAGGED mode.
+    assert !(try { let _ = decode_symbols(stream, mut buf_new(0), 5u64, 2u32, lim)?; true } catch { Error { .. } => false })
+
+    // Crafted: invalid probability sum (sums to 4095 != 4096).
+    let bad_sum = Vec.new<u8>()
+    t_encode_prob_table(mut bad_sum, [2048u32, 2047u32])
+    t_push_varint_u64(mut bad_sum, 1u64)
+    bad_sum.push(0u8)
+    assert !(try { let _ = rans_decode_symbols_raw(bad_sum, mut buf_new(0), 1u64, 5u32, lim)?; true } catch { Error { .. } => false })
+
+    // Crafted: zero-run extending past num_symbols.
+    let bad_zrun = [1u8, ((5u8 << 2) | 3u8)]
+    assert !(try { let _ = rans_decode_symbols_raw(bad_zrun, mut buf_new(0), 1u64, 5u32, lim)?; true } catch { Error { .. } => false })
+
+    // Crafted: tag == 3 with bytes_encoded == 3 (must not panic/OOB!).
+    let bad_4b = Vec.new<u8>()
+    t_encode_prob_table(mut bad_4b, [4096u32])
+    t_push_varint_u64(mut bad_4b, 3u64)
+    bad_4b.push(0u8)
+    bad_4b.push(0u8)
+    bad_4b.push(0xC0u8)
+    assert !(try { let _ = rans_decode_symbols_raw(bad_4b, mut buf_new(0), 1u64, 5u32, lim)?; true } catch { Error { .. } => false })
+
+    // Crafted: num_symbols exceeds limits.max_symbols.
+    let small_lim = Limits { max_faces: 1, max_points: 1, max_attributes: 1, max_symbols: 2, max_output_bytes: 16 }
+    let big_alpha = [5u8, 0u8]
+    assert !(try { let _ = rans_decode_symbols_raw(big_alpha, mut buf_new(0), 1u64, 5u32, small_lim)?; true } catch { Error { .. } => false })
+
+    // Crafted: invalid mbl == 0 and mbl == 19.
+    assert !(try { let _ = rans_decode_symbols_raw(bad_sum, mut buf_new(0), 1u64, 0u32, lim)?; true } catch { Error { .. } => false })
+    assert !(try { let _ = rans_decode_symbols_raw(bad_sum, mut buf_new(0), 1u64, 19u32, lim)?; true } catch { Error { .. } => false })
+
+    // Crafted: invalid scheme == 2, num_components == 0.
+    assert !(try { let _ = decode_symbols([2u8], mut buf_new(0), 1u64, 1u32, lim)?; true } catch { Error { .. } => false })
+    assert !(try { let _ = decode_symbols([1u8], mut buf_new(0), 1u64, 0u32, lim)?; true } catch { Error { .. } => false })
+
+    // Crafted: empty alphabet with non-zero num_values.
+    assert !(try { let _ = rans_decode_symbols_raw([0u8], mut buf_new(0), 1u64, 5u32, lim)?; true } catch { Error { .. } => false })
+
+    // Crafted: tagged bit_length == 33 must fail cleanly.
+    let bad_tag_val = Vec.new<u8>()
+    bad_tag_val.push(0u8) // TAGGED
+    let p33 = Vec.filled<u32>(34u64, 0u32)
+    p33[33] = 4096u32
+    let t33 = t_encode_rans_symbols_raw([33u32], p33, 5u32)
+    for byte in t33 {
+        bad_tag_val.push(byte)
+    }
+    assert !(try { let _ = decode_symbols(bad_tag_val, mut buf_new(0), 1u64, 1u32, lim)?; true } catch { Error { .. } => false })
+
+    // num_values == 0 short-circuits cleanly without consuming input.
+    let b0 = buf_new(0)
+    assert decode_symbols([], mut b0, 0u64, 1u32, lim)?.len() == 0
+    assert b0.pos == 0
+
+    // Raw num_values == 0 with empty alphabet still consumes bytes_encoded header cleanly.
+    let empty_raw = [0u8, 1u8, 0u8]
+    let be = buf_new(0)
+    assert rans_decode_symbols_raw(empty_raw, mut be, 0u64, 5u32, lim)?.len() == 0
+    assert be.pos == 3
+
+    // Crafted: probability entry claims extra byte (token=1) at EOF.
+    let trunc_prob = [1u8, 0x01u8]
+    assert !(try { let _ = rans_decode_symbols_raw(trunc_prob, mut buf_new(0), 1u64, 5u32, lim)?; true } catch { Error { .. } => false })
+
+    // Crafted: probability sum exceeds precision (4096 + 1).
+    let over_sum = Vec.new<u8>()
+    t_encode_prob_table(mut over_sum, [4096u32, 1u32])
+    assert !(try { let _ = rans_decode_symbols_raw(over_sum, mut buf_new(0), 1u64, 5u32, lim)?; true } catch { Error { .. } => false })
+
+    // Crafted: alphabet too large for remaining input (num_symbols = 128, remaining = 1 -> 128/64 > 1).
+    let huge_alpha = [0x80u8, 0x01u8, 0u8]
+    assert !(try { let _ = rans_decode_symbols_raw(huge_alpha, mut buf_new(0), 1u64, 5u32, lim)?; true } catch { Error { .. } => false })
+
+    // mbl=14 -> pb=20, P=1048576 (4-byte tail header tag==3 path + max precision without u32 overflow).
+    let probs14 = [524288u32, 524288u32]
+    let syms14 = [1u32, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1]
+    let enc14 = t_encode_rans_symbols_raw(syms14, probs14, 14u32)
+    let b14 = buf_new(0)
+    let dec14 = rans_decode_symbols_raw(enc14, mut b14, syms14.len(), 14u32, lim)?
+    assert b14.pos == enc14.len()
+    assert dec14.len() == syms14.len()
+    let k14: u64 = 0
+    while k14 < syms14.len() {
+        assert dec14[k14] == syms14[k14]
+        k14 = k14 + 1
+    }
+
+    // Crafted: TAGGED mode alphabet size > 64 rejected even when remaining bytes allow zero-runs.
+    let tagged_big = Vec.new<u8>()
+    tagged_big.push(0u8) // TAGGED
+    t_push_varint_u64(mut tagged_big, 128u64)
+    tagged_big.push(0xFFu8) // 64 zeros
+    tagged_big.push(0xFBu8) // 63 zeros
+    tagged_big.push(0x00u8)
+    let tagged_msg = try {
+        let _ = decode_symbols(tagged_big, mut buf_new(0), 1u64, 1u32, lim)?
+        ""
+    } catch {
+        Error { message } => message,
+    }
+    assert tagged_msg.contains("cap 64")
+
+    // Raw num_values == 0 with non-empty valid alphabet skips prob table & bytes_encoded cleanly.
+    let nz_raw = Vec.new<u8>()
+    t_encode_prob_table(mut nz_raw, [2048u32, 2048u32])
+    t_push_varint_u64(mut nz_raw, 1u64)
+    nz_raw.push(0u8)
+    let bnz = buf_new(0)
+    assert rans_decode_symbols_raw(nz_raw, mut bnz, 0u64, 5u32, lim)?.len() == 0
+    assert bnz.pos == nz_raw.len()
+
+    // Raw num_values == 0 with invalid probability sum still fails loudly.
+    let nz_bad = Vec.new<u8>()
+    t_encode_prob_table(mut nz_bad, [2048u32, 2047u32])
+    t_push_varint_u64(mut nz_bad, 1u64)
+    nz_bad.push(0u8)
+    assert !(try { let _ = rans_decode_symbols_raw(nz_bad, mut buf_new(0), 0u64, 5u32, lim)?; true } catch { Error { .. } => false })
+
+    // Raw num_values == 0 with num_symbols * 8 > max_output_bytes fails loudly with working budget error.
+    let tiny_lim = Limits { max_faces: 10, max_points: 10, max_attributes: 10, max_symbols: 1000, max_output_bytes: 8 }
+    let nz_msg = try {
+        let _ = rans_decode_symbols_raw(nz_raw, mut buf_new(0), 0u64, 5u32, tiny_lim)?
+        ""
+    } catch {
+        Error { message } => message,
+    }
+    assert nz_msg.contains("working memory limit exceeded")
+}

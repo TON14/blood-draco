@@ -1,0 +1,5 @@
+.blood/
+*.wasm
+*.o
+*.so
+*.a

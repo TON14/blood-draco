@@ -1,0 +1,225 @@
+namespace draco
+
+// Pure-Blood Draco v2.2 triangular mesh decoder (caps: [], zero FFI, zero unsafe).
+// Shared types, constants, and frozen internal module contract.
+
+pub const INVALID_INDEX: u32 = 0xFFFFFFFF
+
+// Encoder types
+pub const ENC_TYPE_POINT_CLOUD: u8 = 0
+pub const ENC_TYPE_TRIANGULAR_MESH: u8 = 1
+
+// Encoder methods
+pub const ENC_METHOD_SEQUENTIAL: u8 = 0
+pub const ENC_METHOD_EDGEBREAKER: u8 = 1
+
+// Edgebreaker traversal types
+pub const TRAV_STANDARD: u8 = 0
+pub const TRAV_PREDICTIVE: u8 = 1
+pub const TRAV_VALENCE: u8 = 2
+
+// Attribute decoder types
+pub const ATT_DEC_VERTEX: u8 = 0
+pub const ATT_DEC_CORNER: u8 = 1
+
+// Attribute traversal methods
+pub const ATT_TRAV_DEPTH_FIRST: u8 = 0
+pub const ATT_TRAV_PREDICTION_DEGREE: u8 = 1
+
+// Sequential attribute decoder types
+pub const SEQ_DEC_GENERIC: u8 = 0
+pub const SEQ_DEC_INTEGER: u8 = 1
+pub const SEQ_DEC_QUANTIZATION: u8 = 2
+pub const SEQ_DEC_NORMALS: u8 = 3
+
+// Prediction schemes (i8 wire values; -1 = none)
+pub const PRED_DIFFERENCE: i8 = 0
+pub const PRED_PARALLELOGRAM: i8 = 1
+pub const PRED_MULTI_PARALLELOGRAM: i8 = 2
+pub const PRED_TEX_COORDS_DEPRECATED: i8 = 3
+pub const PRED_CONSTRAINED_MULTI_PARALLELOGRAM: i8 = 4
+pub const PRED_TEX_COORDS_PORTABLE: i8 = 5
+pub const PRED_GEOMETRIC_NORMAL: i8 = 6
+
+// Prediction transforms (i8 wire values; -1 = none)
+pub const XFORM_DELTA: i8 = 0
+pub const XFORM_WRAP: i8 = 1
+pub const XFORM_OCTAHEDRON_LEGACY: i8 = 2
+pub const XFORM_OCTAHEDRON_CANONICALIZED: i8 = 3
+
+// Draco GeometryAttribute::Type values
+pub const ATT_TYPE_POSITION: u8 = 0
+pub const ATT_TYPE_NORMAL: u8 = 1
+pub const ATT_TYPE_COLOR: u8 = 2
+pub const ATT_TYPE_TEX_COORD: u8 = 3
+pub const ATT_TYPE_GENERIC: u8 = 4
+
+// Draco DataType values (matching google/draco DataType enum)
+pub const DT_INT8: u8 = 1
+pub const DT_UINT8: u8 = 2
+pub const DT_INT16: u8 = 3
+pub const DT_UINT16: u8 = 4
+pub const DT_INT32: u8 = 5
+pub const DT_UINT32: u8 = 6
+pub const DT_FLOAT32: u8 = 9
+
+// Header flags
+pub const HEADER_FLAG_METADATA: u16 = 0x8000
+
+pub struct Error {
+    pub message: str
+}
+
+pub fn Error.new(move message: str) -> Error {
+    Error { message }
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub max_faces: u32
+    pub max_points: u32
+    pub max_attributes: u32
+    pub max_symbols: u64
+    pub max_output_bytes: u64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_faces: 4_000_000,
+        max_points: 4_000_000,
+        max_attributes: 64,
+        max_symbols: 32_000_000,
+        max_output_bytes: 268_435_456, // 256 MiB
+    }
+}
+
+@derive(Copy)
+pub struct Header {
+    pub major: u8
+    pub minor: u8
+    pub encoder_type: u8
+    pub encoder_method: u8
+    pub flags: u16
+}
+
+pub struct Attribute {
+    pub unique_id: u32
+    pub att_type: u8
+    pub data_type: u8
+    pub num_components: u8
+    pub normalized: bool
+    pub byte_stride: u32
+    /// Tightly packed per-point raw little-endian bytes (`num_points * byte_stride`).
+    pub data: Vec<u8>
+}
+
+pub struct Mesh {
+    pub num_faces: u32
+    pub num_points: u32
+    /// Triangle vertex indices (`num_faces * 3`).
+    pub indices: Vec<u32>
+    pub attributes: Vec<Attribute>
+}
+
+// Byte cursor over a borrowed slice (no copies).
+@derive(Copy)
+pub struct Buf {
+    pub pos: u64
+}
+
+// Raw bit reader used by Draco StartBitDecoding(decode_size) / DecodeLeastSignificantBits32 / DecodeBits.
+// When `reversed == false`, reads bits LSB-first from bytes starting at `start_pos`.
+// Note: google/draco DecodeBitBuffer reads raw u8/u32 words LSB-first.
+@derive(Copy)
+pub struct RawBitReader {
+    pub bit_pos: u64
+    pub end_byte: u64
+    pub start_byte: u64
+}
+
+// Decoded mesh connectivity + attribute-corner seam tables produced by `connectivity.blood`.
+pub struct CornerTable {
+    pub num_faces: u32
+    pub num_vertices: u32
+    pub corner_to_vertex: Vec<u32>
+    pub opposite_corners: Vec<u32>
+    pub vertex_corners: Vec<u32>
+}
+
+pub struct AttrCornerTable {
+    pub no_interior_seams: bool
+    pub is_edge_on_seam: Vec<u8>
+    pub is_vertex_on_seam: Vec<u8>
+    pub corner_to_vertex: Vec<u32>
+    pub vertex_corners: Vec<u32>
+    pub num_vertices: u32
+}
+
+pub struct DecodedConnectivity {
+    pub num_faces: u32
+    pub num_points: u32
+    pub is_sequential: bool
+    /// Face indices mapped to PointIndex (`num_faces * 3`).
+    pub indices: Vec<u32>
+    /// Base corner table (empty if sequential).
+    pub corner_table: CornerTable
+    /// Per-attribute-data seam tables (`num_attribute_data` entries).
+    pub attr_tables: Vec<AttrCornerTable>
+    /// Map from PointIndex -> corner index (for edgebreaker vertex/corner traversals).
+    pub point_to_corner: Vec<u32>
+    /// Map from corner index -> PointIndex (`num_faces * 3`).
+    pub corner_to_point: Vec<u32>
+    /// Per-decoder traversal seed face orders if needed (unused; derived from corner_table).
+    pub num_attr_data: u32
+}
+
+@derive(Copy)
+pub struct WorkingBudget {
+    pub used: u64
+    pub limit: u64
+}
+
+pub fn WorkingBudget.new(limit: u64) -> WorkingBudget {
+    WorkingBudget { used: 0u64, limit }
+}
+
+pub fn budget_charge(mut wb: WorkingBudget, bytes: u64, context: str) fails { Error } {
+    if bytes > wb.limit || wb.used > wb.limit - bytes {
+        fail Error.new("${context}: working memory limit exceeded (need ${bytes}, used ${wb.used}, limit ${wb.limit})")
+    }
+    wb.used = wb.used + bytes
+}
+
+pub fn budget_charge_mul(mut wb: WorkingBudget, count: u64, elem_size: u64, context: str) fails { Error } {
+    let bytes = match checked_mul_u64(count, elem_size) {
+        .Some(v) => v,
+        .None => fail Error.new("${context}: working memory limit exceeded (size overflow)"),
+    }
+    budget_charge(mut wb, bytes, context)?
+}
+
+pub fn budget_release(mut wb: WorkingBudget, bytes: u64) {
+    if bytes >= wb.used {
+        wb.used = 0u64
+    } else {
+        wb.used = wb.used - bytes
+    }
+}
+
+pub fn data_type_size(dt: u8) -> u32 {
+    match dt {
+        DT_INT8 => 1,
+        DT_UINT8 => 1,
+        DT_INT16 => 2,
+        DT_UINT16 => 2,
+        DT_INT32 => 4,
+        DT_UINT32 => 4,
+        DT_FLOAT32 => 4,
+        _ => 0,
+    }
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 { return .Some(0) }
+    if b > u64.MAX / a { .None } else { .Some(a * b) }
+}
