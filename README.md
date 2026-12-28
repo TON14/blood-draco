@@ -19,7 +19,7 @@ Pure-Blood, zero-FFI, zero-`unsafe` **Draco v2.2** triangular mesh decoder (`nam
   - **`370 / 370` exact byte-for-byte PASS, `0` FAIL, `0` false accepts** (`296` unique SHA-256 blobs; `28,095,064` decoded DRC0 bytes, `681,014` faces, `521,460` points, `1,304` attributes).
   - Historical `v0.1.0` telemetry and fuzzing (not re-run in default CI): `STANDARD: 290`, `VALENCE: 78`, `SEQUENTIAL: 2`, `207` with topology splits; mutation fuzz (`1,500` mutated `.drc` blobs): `ok = 654`, `clean_err = 846`, `real_crashes = 0`, `timeouts = 0`.
 
-Why both workflows exist: fast PR CI guarantees zero regressions in types, lints, unit/DoS tests, and zero-import WASM portability without mutating the repository root; the heavier conformance workflow fetches pinned upstream repos via sparse checkout and verifies exact byte-for-byte parity with the reference C++ implementation (attaching `conformance-report.json` to tagged releases).
+Why both workflows exist: fast PR CI guarantees zero regressions in types, lints, unit/DoS tests, and zero-import WASM portability without mutating the repository root; the heavier conformance workflow fetches pinned upstream repos via sparse checkout and verifies exact byte-for-byte parity with the reference C++ implementation (attaching `conformance-report.json` to tagged releases). `draco_oracle` compiles with `-ffp-contract=off` for deterministic non-contracted IEEE-754 rounding across `amd64v3`/ARM64 runners, matching `blood-draco`.
 
 ## Reproducing Locally
 

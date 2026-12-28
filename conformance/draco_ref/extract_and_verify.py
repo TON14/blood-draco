@@ -647,7 +647,12 @@ def compare_cli(
                             first_diff = next(
                                 j for j in range(len(ga["data"])) if ga["data"][j] != ca["data"][j]
                             )
-                            diffs.append(f"attr{i}(uid={ga['unique_id']}) byte@{first_diff}")
+                            g_hex = ga["data"][first_diff:first_diff + 4].hex()
+                            c_hex = ca["data"][first_diff:first_diff + 4].hex()
+                            diffs.append(
+                                f"attr{i}(uid={ga['unique_id']}) byte@{first_diff} "
+                                f"gold={g_hex} cand={c_hex}"
+                            )
                         else:
                             diffs.append(f"attr{i} meta")
                 reason = ", ".join(diffs) or "byte mismatch"

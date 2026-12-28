@@ -35,10 +35,12 @@ EXCLUDE_FILES = {"conformance-report.json"}
 EXCLUDE_SUFFIXES = {".wasm", ".o", ".so", ".a", ".pyc"}
 ORACLE_BUILD_FLAGS = {
     "cmake_build_type": "Release",
+    "cmake_c_flags": "-ffp-contract=off",
+    "cmake_cxx_flags": "-ffp-contract=off",
     "draco_tests": "OFF",
     "draco_transcoder_supported": "OFF",
     "cmake_target": "draco_static",
-    "cxx_flags": ["-std=c++17", "-O2"],
+    "cxx_flags": ["-std=c++17", "-O2", "-ffp-contract=off"],
 }
 
 
@@ -230,12 +232,16 @@ def build_draco_oracle(
     if not cxx_bin:
         raise RuntimeError("g++ or c++ is required to build draco_oracle")
 
+    cxx_ver = run_capture([cxx_bin, "--version"]).splitlines()[0]
+    print(f"[oracle] compiler: {cxx_bin} ({cxx_ver})")
     build_dir.mkdir(parents=True, exist_ok=True)
     cmake_cmd = [
         cmake_bin,
         "-S", str(draco_dir),
         "-B", str(build_dir),
         f"-DCMAKE_BUILD_TYPE={ORACLE_BUILD_FLAGS['cmake_build_type']}",
+        f"-DCMAKE_C_FLAGS={ORACLE_BUILD_FLAGS['cmake_c_flags']}",
+        f"-DCMAKE_CXX_FLAGS={ORACLE_BUILD_FLAGS['cmake_cxx_flags']}",
         f"-DDRACO_TESTS={ORACLE_BUILD_FLAGS['draco_tests']}",
         f"-DDRACO_TRANSCODER_SUPPORTED={ORACLE_BUILD_FLAGS['draco_transcoder_supported']}",
     ]
