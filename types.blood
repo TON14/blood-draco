@@ -70,6 +70,7 @@ pub struct Error {
     pub message: str
 }
 
+@cold
 pub fn Error.new(move message: str) -> Error {
     Error { message }
 }
@@ -183,9 +184,15 @@ pub fn WorkingBudget.new(limit: u64) -> WorkingBudget {
     WorkingBudget { used: 0u64, limit }
 }
 
+@cold
+priv fn budget_fail(bytes: u64, used: u64, limit: u64, context: str) fails { Error } {
+    fail Error.new("${context}: working memory limit exceeded (need ${bytes}, used ${used}, limit ${limit})")
+}
+
+@inline
 pub fn budget_charge(mut wb: WorkingBudget, bytes: u64, context: str) fails { Error } {
     if bytes > wb.limit || wb.used > wb.limit - bytes {
-        fail Error.new("${context}: working memory limit exceeded (need ${bytes}, used ${wb.used}, limit ${wb.limit})")
+        budget_fail(bytes, wb.used, wb.limit, context)?
     }
     wb.used = wb.used + bytes
 }
@@ -198,6 +205,7 @@ pub fn budget_charge_mul(mut wb: WorkingBudget, count: u64, elem_size: u64, cont
     budget_charge(mut wb, bytes, context)?
 }
 
+@inline
 pub fn budget_release(mut wb: WorkingBudget, bytes: u64) {
     if bytes >= wb.used {
         wb.used = 0u64
@@ -206,6 +214,7 @@ pub fn budget_release(mut wb: WorkingBudget, bytes: u64) {
     }
 }
 
+@inline
 pub fn data_type_size(dt: u8) -> u32 {
     match dt {
         DT_INT8 => 1,
@@ -219,6 +228,7 @@ pub fn data_type_size(dt: u8) -> u32 {
     }
 }
 
+@inline
 pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
     if a == 0 || b == 0 { return .Some(0) }
     if b > u64.MAX / a { .None } else { .Some(a * b) }

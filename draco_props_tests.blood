@@ -1,0 +1,346 @@
+namespace draco
+
+// Zero-allocation @budget wrappers and pkg/verify property tests for blood-draco.
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_bitstream_step(data: [u8]) -> u64 {
+    let b = buf_new(0u64)
+    let u0 = match try { buf_read_u8(data, mut b)? } { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+    let u1 = match try { buf_read_u16_le(data, mut b)? } { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+    let u2 = match try { buf_read_u32_le(data, mut b)? } { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+    let u3 = match try { buf_read_i32_le(data, mut b)? } { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+    let u4 = match try { buf_read_f32_le(data, mut b)? } { .Ok(v) => std.f32.to_bits(v).to_u64(), .Err(_) => 0u64 }
+    let v32 = match try { decode_varint_u32(data, mut b)? } { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+    let v64 = match try { decode_varint_u64(data, mut b)? } { .Ok(v) => v, .Err(_) => 0u64 }
+    let z = sym_to_i32((u0 ^ u2).to_u32()).to_u64()
+    u0 ^ u1 ^ u2 ^ u3 ^ u4 ^ v32 ^ v64 ^ z
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_raw_bits_step(data: [u8]) -> u64 {
+    let b = buf_new(0u64)
+    let r = match try { rbr_start(data, mut b, false)? } {
+        .Ok(rr) => rr,
+        .Err(_) => return 0u64,
+    }
+    let b0 = match try { rbr_get_bit(data, mut r)? } { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+    let w0 = match try { rbr_get_lsb32(data, mut r, 11u32)? } { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+    let w1 = match try { rbr_get_lsb32(data, mut r, 32u32)? } { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+    rbr_finish(r, mut b)
+    b0 ^ w0 ^ w1 ^ b.pos
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn budget_rans_bit_step(data: [u8]) -> u64 {
+    let b = buf_new(0u64)
+    let d = match try { rans_bit_start(data, mut b)? } {
+        .Ok(dd) => dd,
+        .Err(_) => return 0u64,
+    }
+    let bit = match try { rans_bit_next(data, mut d)? } { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+    let word = match try { rans_bit_get_lsb32(data, mut d, 8u32)? } { .Ok(v) => v.to_u64(), .Err(_) => 0u64 }
+    bit ^ word
+}
+
+priv fn pt_encode_varint_u64(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while true {
+        let byte = (v & 0x7Fu64).to_u8()
+        v = v >> 7
+        if v == 0u64 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+priv fn pt_encode_rans_bits(bits: [u32], prob_zero: u8) -> Vec<u8> {
+    let p0 = prob_zero.to_u32()
+    let p = 256u32 - p0
+    let state: u32 = 4096u32
+    let raw = Vec.new<u8>()
+    let i = bits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let val = bits[i]
+        let l_s = if val != 0u32 { p } else { p0 }
+        let threshold = 4096u32 * l_s
+        if state >= threshold {
+            raw.push((state & 0xFFu32).to_u8())
+            state = state >> 8
+        }
+        let quot = state / l_s
+        let rem = state % l_s
+        state = quot * 256u32 + rem + (if val != 0u32 { 0u32 } else { p })
+    }
+    let s = state - 4096u32
+    if s < (1u32 << 6) {
+        raw.push(s.to_u8())
+    } else if s < (1u32 << 14) {
+        let v = ((1u32 << 14) + s).to_u16()
+        raw.push((v & 0xFFu16).to_u8())
+        raw.push(((v >> 8) & 0xFFu16).to_u8())
+    } else {
+        let v = (2u32 << 22) + s
+        raw.push((v & 0xFFu32).to_u8())
+        raw.push(((v >> 8) & 0xFFu32).to_u8())
+        raw.push(((v >> 16) & 0xFFu32).to_u8())
+    }
+    let out = Vec.new<u8>()
+    out.push(prob_zero)
+    pt_encode_varint_u64(mut out, raw.len())
+    for byte in raw {
+        out.push(byte)
+    }
+    out
+}
+
+priv fn pt_encode_raw_symbols(syms: [u32], probs: [u32], mbl: u32) -> Vec<u8> {
+    let pb = std.num.clamp((3u32 * mbl) / 2u32, 12u32, 20u32)
+    let rans_precision: u32 = 1u32 << pb
+    let l_base: u32 = rans_precision << 2
+    let cums = Vec.filled<u32>(probs.len(), 0u32)
+    let cum: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < probs.len() {
+        cums[ci] = cum
+        cum = cum + probs[ci]
+        ci = ci + 1u64
+    }
+    let raw = Vec.new<u8>()
+    let state = l_base
+    let i = syms.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let s = syms[i].to_u64()
+        let p = probs[s]
+        let threshold = 1024u32 * p
+        while state >= threshold {
+            raw.push((state & 0xFFu32).to_u8())
+            state = state >> 8
+        }
+        state = (state / p) * rans_precision + (state % p) + cums[s]
+    }
+    let s = state - l_base
+    if s < (1u32 << 6) {
+        raw.push(s.to_u8())
+    } else if s < (1u32 << 14) {
+        let v = ((1u32 << 14) + s).to_u16()
+        raw.push((v & 0xFFu16).to_u8())
+        raw.push(((v >> 8) & 0xFFu16).to_u8())
+    } else if s < (1u32 << 22) {
+        let v = (2u32 << 22) + s
+        raw.push((v & 0xFFu32).to_u8())
+        raw.push(((v >> 8) & 0xFFu32).to_u8())
+        raw.push(((v >> 16) & 0xFFu32).to_u8())
+    } else {
+        let v = (3u32 << 30) + s
+        raw.push((v & 0xFFu32).to_u8())
+        raw.push(((v >> 8) & 0xFFu32).to_u8())
+        raw.push(((v >> 16) & 0xFFu32).to_u8())
+        raw.push(((v >> 24) & 0xFFu32).to_u8())
+    }
+    let out = Vec.new<u8>()
+    pt_encode_varint_u64(mut out, probs.len())
+    let pi: u64 = 0u64
+    while pi < probs.len() {
+        let prob = probs[pi]
+        let extra: u32 = 0u32
+        if prob >= (1u32 << 6) {
+            extra = extra + 1u32
+            if prob >= (1u32 << 14) {
+                extra = extra + 1u32
+            }
+        }
+        out.push((((prob << 2) | extra) & 0xFFu32).to_u8())
+        let k: u32 = 0u32
+        while k < extra {
+            out.push(((prob >> (8u32 * (k + 1u32) - 2u32)) & 0xFFu32).to_u8())
+            k = k + 1u32
+        }
+        pi = pi + 1u64
+    }
+    pt_encode_varint_u64(mut out, raw.len())
+    for byte in raw {
+        out.push(byte)
+    }
+    out
+}
+
+test "draco hot helpers zero heap allocs and zero buffer copies" {
+    let sample = [
+        0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00,
+        0x01, 0x02, 0x03, 0x04, 0x81, 0x02, 0x82, 0x03,
+    ]
+    let r0 = budget_bitstream_step(sample)
+    let r1 = budget_raw_bits_step(sample)
+    let bits = [1u32, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 0, 1]
+    let enc = pt_encode_rans_bits(bits, 128u8)
+    let r2 = budget_rans_bit_step(enc.view_of())
+    assert r0 != 0u64
+    assert r1 != 0u64
+    assert r2 == 0b0110_0101u64 ^ 1u64
+}
+
+test "verify property varint u32 and u64 round-trip" {
+    verify.property(verify.TrialOptions { seed: 101u64, trials: 250u64, name: "draco_varint" }) { mut t =>
+        let v64 = t.draw<u64>()
+        let buf = Vec.new<u8>()
+        pt_encode_varint_u64(mut buf, v64)
+        let cur = buf_new(0u64)
+        let ok64 = match try { decode_varint_u64(buf.view_of(), mut cur)? } {
+            .Ok(got) => got == v64 && cur.pos == buf.len(),
+            .Err(_) => false,
+        }
+        let v32 = t.draw<u32>()
+        let buf32 = Vec.new<u8>()
+        pt_encode_varint_u64(mut buf32, v32.to_u64())
+        let cur32 = buf_new(0u64)
+        let ok32 = match try { decode_varint_u32(buf32.view_of(), mut cur32)? } {
+            .Ok(got) => got == v32 && cur32.pos == buf32.len(),
+            .Err(_) => false,
+        }
+        ok64 && ok32
+    }
+}
+
+test "verify property zigzag sym_to_i32 bijection" {
+    verify.property(verify.TrialOptions { seed: 202u64, trials: 300u64, name: "draco_zigzag" }) { mut t =>
+        let s = t.draw<u32>()
+        let signed = sym_to_i32(s)
+        let back: u32 = if signed >= 0i32 {
+            (signed.to_u32() << 1)
+        } else {
+            (((-(signed + 1i32)).to_u32()) << 1) | 1u32
+        }
+        back == s
+    }
+}
+
+test "verify property rANS bit decoder round-trip" {
+    verify.property(verify.TrialOptions { seed: 303u64, trials: 150u64, name: "draco_rans_bit" }) { mut t =>
+        let p0 = t.uint_span(1u64, 255u64).to_u8()
+        let n = t.uint_span(1u64, 64u64)
+        let bits = Vec.with_capacity<u32>(n)
+        let i: u64 = 0u64
+        while i < n {
+            bits.push(if t.bool() { 1u32 } else { 0u32 })
+            i = i + 1u64
+        }
+        let enc = pt_encode_rans_bits(bits.view_of(), p0)
+        let cur = buf_new(0u64)
+        match try { rans_bit_start(enc.view_of(), mut cur)? } {
+            .Err(_) => false,
+            .Ok(d) => {
+                let dec = d
+                let ok = cur.pos == enc.len()
+                let k: u64 = 0u64
+                while ok && k < n {
+                    ok = match try { rans_bit_next(enc.view_of(), mut dec)? } {
+                        .Ok(got) => got == bits[k],
+                        .Err(_) => false,
+                    }
+                    k = k + 1u64
+                }
+                ok
+            },
+        }
+    }
+}
+
+test "verify property rANS raw symbol decoder round-trip" {
+    verify.property(verify.TrialOptions { seed: 404u64, trials: 120u64, name: "draco_rans_sym" }) { mut t =>
+        let n = t.uint_span(1u64, 48u64)
+        let syms = Vec.with_capacity<u32>(n)
+        let i: u64 = 0u64
+        while i < n {
+            syms.push(t.pick(4u64).to_u32())
+            i = i + 1u64
+        }
+        let probs = [1024u32, 512u32, 1536u32, 1024u32]
+        let enc = pt_encode_raw_symbols(syms.view_of(), probs, 2u32)
+        let cur = buf_new(0u64)
+        match try { rans_decode_symbols_raw(enc.view_of(), mut cur, n, 2u32, Limits.default())? } {
+            .Err(_) => false,
+            .Ok(got) => {
+                let ok = cur.pos == enc.len() && got.len() == n
+                let k: u64 = 0u64
+                while ok && k < n {
+                    ok = got[k] == syms[k]
+                    k = k + 1u64
+                }
+                ok
+            },
+        }
+    }
+}
+
+test "verify property octahedral transforms involutions and unit norm" {
+    verify.property(verify.TrialOptions { seed: 505u64, trials: 200u64, name: "draco_oct" }) { mut t =>
+        let q = t.uint_span(2u64, 14u64).to_i32()
+        let ob = match try { oct_box_new(q)? } {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let s = t.int_span((-ob.center).to_i64(), ob.center.to_i64()).to_i32()
+        let tv = t.int_span((-ob.center).to_i64(), ob.center.to_i64()).to_i32()
+        // Outside diamond, invert_diamond maps back into the diamond; strictly inside the
+        // non-seam boundary square (|s| < center && |t| < center) it is an exact involution.
+        let diamond_ok = if !oct_is_in_diamond(ob, s, tv) {
+            let inv1 = oct_invert_diamond(ob, s, tv)
+            let lands_in = oct_is_in_diamond(ob, inv1.0, inv1.1)
+            let inv_ok = if s > -ob.center && s < ob.center && tv > -ob.center && tv < ob.center {
+                let inv2 = oct_invert_diamond(ob, inv1.0, inv1.1)
+                inv2.0 == s && inv2.1 == tv
+            } else {
+                true
+            }
+            lands_in && inv_ok
+        } else {
+            true
+        }
+        // Unit vector norm is 1.0 (or 0 for degenerate) and finite; mod_max stays in [-center, center].
+        let us = t.uint_span(0u64, ob.max_val.to_u64()).to_i32()
+        let ut = t.uint_span(0u64, ob.max_val.to_u64()).to_i32()
+        let uvec = oct_coords_to_unit_vec(ob, us, ut)
+        let norm_sq = uvec.0 * uvec.0 + uvec.1 * uvec.1 + uvec.2 * uvec.2
+        let norm_ok = (norm_sq > 0.99f32 && norm_sq < 1.01f32) || norm_sq == 0.0f32
+        let rot = t.uint_span(0u64, 3u64).to_i32()
+        let r1 = oct_canon_rotate(s, tv, rot)
+        let r2 = oct_canon_rotate(r1.0, r1.1, (4i32 - rot) % 4i32)
+        let rot_ok = r2.0 == s && r2.1 == tv
+        diamond_ok && norm_ok && rot_ok
+    }
+}
+
+test "verify property decode_mesh crash freedom on arbitrary mutated bytes" {
+    verify.property(verify.TrialOptions { seed: 606u64, trials: 200u64, name: "draco_fuzz_bytes" }) { mut t =>
+        let raw = t.bytes(64u64)
+        let lim = Limits {
+            max_faces: 4096u32,
+            max_points: 4096u32,
+            max_attributes: 16u32,
+            max_symbols: 16384u64,
+            max_output_bytes: 65536u64,
+        }
+        let _ = match try { decode_mesh(raw.view_of(), lim)? } {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        // Any Ok or clean Err without trapping passes; also test DRACO v2.2 header prefix mutations.
+        let hdr_mut = Vec.new<u8>()
+        for ch in [68u8, 82u8, 65u8, 67u8, 79u8, 2u8, 2u8, ENC_TYPE_TRIANGULAR_MESH, if t.bool() { ENC_METHOD_EDGEBREAKER } else { ENC_METHOD_SEQUENTIAL }, 0u8, 0u8] {
+            hdr_mut.push(ch)
+        }
+        for byte in raw {
+            hdr_mut.push(byte)
+        }
+        let _ = match try { decode_mesh(hdr_mut.view_of(), lim)? } {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        true
+    }
+}

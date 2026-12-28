@@ -4,6 +4,7 @@
 *.so
 *.a
 conformance-report.json
+bench-report.json
 __pycache__/
 *.pyc
 conformance/.cache/

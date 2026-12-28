@@ -8,66 +8,84 @@ namespace draco
 // Draco's two's-complement unsigned/signed semantics match google/draco 1.5.7
 // without trapping on edge-case or malformed inputs.
 
+@cold
+priv fn attr_fail(move msg: str) fails { Error } {
+    fail Error.new(move msg)
+}
+
+@inline
 @overflow(wrap)
 priv fn wrap_add_i32(a: i32, b: i32) -> i32 {
     a + b
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_sub_i32(a: i32, b: i32) -> i32 {
     a - b
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_mul_i32(a: i32, b: i32) -> i32 {
     a * b
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_neg_i32(a: i32) -> i32 {
     -a
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_add_u32(a: u32, b: u32) -> u32 {
     a + b
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_sub_u32(a: u32, b: u32) -> u32 {
     a - b
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_add_i64(a: i64, b: i64) -> i64 {
     a + b
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_sub_i64(a: i64, b: i64) -> i64 {
     a - b
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_mul_i64(a: i64, b: i64) -> i64 {
     a * b
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
     a + b
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_sub_u64(a: u64, b: u64) -> u64 {
     a - b
 }
 
+@inline
 @overflow(wrap)
 priv fn wrap_mul_u64(a: u64, b: u64) -> u64 {
     a * b
 }
 
+@inline
 priv fn i64_to_i32_wrap(v: i64) -> i32 {
     (v.to_u64() & 0xFFFFFFFFu64).to_u32().to_i32()
 }
@@ -141,34 +159,19 @@ priv fn int_sqrt_u64(number: u64) -> u64 {
     }
 }
 
-priv fn push_u16_le(mut out: Vec<u8>, v: u32) {
-    out.push((v & 0xFFu32).to_u8())
-    out.push(((v >> 8) & 0xFFu32).to_u8())
-}
-
-priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
-    out.push((v & 0xFFu32).to_u8())
-    out.push(((v >> 8) & 0xFFu32).to_u8())
-    out.push(((v >> 16) & 0xFFu32).to_u8())
-    out.push(((v >> 24) & 0xFFu32).to_u8())
-}
-
-priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
-    push_u32_le(mut out, std.f32.to_bits(v))
-}
-
+@inline
 priv fn read_uncompressed_u32_le(data: [u8], mut b: Buf, num_bytes: u8) -> u32 fails { Error } {
-    if num_bytes == 0 {
-        return 0
+    match num_bytes {
+        0u8 => 0u32,
+        1u8 => buf_read_u8(data, mut b)?.to_u32(),
+        2u8 => buf_read_u16_le(data, mut b)?.to_u32(),
+        3u8 => {
+            let off = buf_skip(data, mut b, 3u64)?
+            std.bytes.load_u24_le(data, off)
+        },
+        4u8 => buf_read_u32_le(data, mut b)?,
+        _ => { attr_fail("attribute: uncompressed num_bytes ${num_bytes} > 4")?; 0u32 },
     }
-    let val: u32 = 0
-    let i: u8 = 0
-    while i < num_bytes {
-        let byte = buf_read_u8(data, mut b)?
-        val = val | (byte.to_u32() << (i.to_u32() * 8u32))
-        i = i + 1
-    }
-    val
 }
 
 // --- OctahedronToolBox (exact port of normal_compression_utils.h) ---
@@ -317,6 +320,7 @@ priv fn oct_mod_max(ob: OctBox, x: i32) -> i32 {
     }
 }
 
+@inline
 priv fn oct_coords_to_unit_vec(ob: OctBox, s: i32, t: i32) -> (f32, f32, f32) {
     let one: f32 = 1.0
     let zero: f32 = 0.0
@@ -358,6 +362,7 @@ priv fn wrap_xform_decode(data: [u8], mut b: Buf) -> WrapTransform fails { Error
     WrapTransform { min_val, max_val, max_dif }
 }
 
+@inline
 priv fn wrap_xform_apply_one(wt: WrapTransform, pred: i32, corr: i32) -> i32 {
     let clamped = if pred > wt.max_val {
         wt.max_val
@@ -1227,25 +1232,19 @@ priv fn decode_corrections(
 ) -> Vec<i32> fails { Error } {
     let compressed = buf_read_u8(data, mut b)?
     if compressed > 0 {
-        let syms = decode_symbols_budgeted(data, mut b, num_values, portable_nc.to_u32(), limits, mut budget)?
-        budget_charge_mul(mut budget, num_values, 4u64, "attribute corrections")?
-        let corr: Vec<i32> = Vec.with_capacity<i32>(num_values)
-        let si: u64 = 0
-        while si < num_values {
-            let s = syms[si]
-            if are_corrections_positive {
-                corr.push(s.to_i32())
-            } else {
-                corr.push(sym_to_i32(s))
-            }
-            si = si + 1
-        }
-        budget_release(mut budget, num_values * 4u64)
-        corr
+        decode_symbols_i32_budgeted(
+            data,
+            mut b,
+            num_values,
+            portable_nc.to_u32(),
+            are_corrections_positive,
+            limits,
+            mut budget,
+        )?
     } else {
         let num_bytes = buf_read_u8(data, mut b)?
         if num_bytes > 4u8 {
-            fail Error.new("attribute: uncompressed num_bytes ${num_bytes} > 4")
+            attr_fail("attribute: uncompressed num_bytes ${num_bytes} > 4")?
         }
         let need_bytes = match checked_mul_u64(num_values, num_bytes.to_u64()) {
             .Some(v) => v,
@@ -1253,7 +1252,7 @@ priv fn decode_corrections(
         }
         let rem = if b.pos <= data.len() { data.len() - b.pos } else { 0u64 }
         if need_bytes > rem {
-            fail Error.new("attribute: uncompressed data truncated (need ${need_bytes}, remaining ${rem})")
+            attr_fail("attribute: uncompressed data truncated (need ${need_bytes}, remaining ${rem})")?
         }
         budget_charge_mul(mut budget, num_values, 4u64, "attribute uncompressed corrections")?
         let corr: Vec<i32> = Vec.with_capacity<i32>(num_values)
@@ -1301,13 +1300,9 @@ priv fn decode_portable_attr(
         }
         let start = buf_skip(data, mut b, raw_len)?
         budget_charge(mut budget, raw_len, "generic attribute raw_data")?
-        let raw: Vec<u8> = Vec.with_capacity<u8>(raw_len)
-        let i: u64 = 0
-        while i < raw_len {
-            raw.push(data[start + i])
-            i = i + 1
-        }
-        ap.raw_data = move raw
+        let raw_buf = std.bytes.Bytes.with_capacity(raw_len)
+        raw_buf.push_bytes(data[start..start + raw_len])
+        ap.raw_data = raw_buf.into_vec()
         return ap
     }
 
@@ -1498,6 +1493,8 @@ priv fn decode_portable_transform_data(
 priv fn materialize_attribute(
     desc: AttrDesc,
     ap: AttrPortable,
+    portable_override: [i32],
+    use_portable_override: bool,
     num_points: u64,
     num_entries: u64,
     point_to_entry: [u32],
@@ -1507,43 +1504,45 @@ priv fn materialize_attribute(
         .Some(v) => v,
         .None => fail Error.new("attribute output: byte length overflow"),
     }
-    let out: Vec<u8> = Vec.with_capacity<u8>(out_len)
+    let out = std.bytes.Bytes.with_capacity(out_len)
     let nc = desc.num_components.to_u64()
+    let pdata = if use_portable_override { portable_override } else { ap.portable_data.view_of() }
 
     if desc.seq_dec_type == SEQ_DEC_GENERIC {
+        let raw = ap.raw_data.view_of()
         let p: u64 = 0
         while p < num_points {
             let entry = point_to_entry[p]
             if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
-                fail Error.new("generic attribute: unmapped point ${p}")
+                attr_fail("generic attribute: unmapped point ${p}")?
             }
             let src_base = entry.to_u64() * stride64
-            let k: u64 = 0
-            while k < stride64 {
-                out.push(ap.raw_data[src_base + k])
-                k = k + 1
-            }
+            out.push_bytes(raw[src_base..src_base + stride64])
             p = p + 1
         }
     } else if desc.seq_dec_type == SEQ_DEC_INTEGER {
+        let is_u8 = desc.data_type == DT_INT8 || desc.data_type == DT_UINT8
+        let is_u16 = desc.data_type == DT_INT16 || desc.data_type == DT_UINT16
+        let is_u32 = desc.data_type == DT_INT32 || desc.data_type == DT_UINT32
+        if !is_u8 && !is_u16 && !is_u32 {
+            attr_fail("integer attribute: unsupported data_type ${desc.data_type}")?
+        }
         let p: u64 = 0
         while p < num_points {
             let entry = point_to_entry[p]
             if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
-                fail Error.new("integer attribute: unmapped point ${p}")
+                attr_fail("integer attribute: unmapped point ${p}")?
             }
             let src_base = entry.to_u64() * nc
             let c: u64 = 0
             while c < nc {
-                let v = ap.portable_data[src_base + c].to_u32()
-                if desc.data_type == DT_INT8 || desc.data_type == DT_UINT8 {
-                    out.push((v & 0xFFu32).to_u8())
-                } else if desc.data_type == DT_INT16 || desc.data_type == DT_UINT16 {
-                    push_u16_le(mut out, v)
-                } else if desc.data_type == DT_INT32 || desc.data_type == DT_UINT32 {
-                    push_u32_le(mut out, v)
+                let v = pdata[src_base + c].to_u32()
+                if is_u8 {
+                    out.push_byte((v & 0xFFu32).to_u8())
+                } else if is_u16 {
+                    out.push_u16_le((v & 0xFFFFu32).to_u16())
                 } else {
-                    fail Error.new("integer attribute: unsupported data_type ${desc.data_type}")
+                    out.push_u32_le(v)
                 }
                 c = c + 1
             }
@@ -1552,21 +1551,54 @@ priv fn materialize_attribute(
     } else if desc.seq_dec_type == SEQ_DEC_QUANTIZATION {
         let max_q: i32 = ((1u32 << ap.qbits.to_u32()) - 1u32).to_i32()
         let delta: f32 = ap.quant_range / max_q.to_f32()
-        let p: u64 = 0
-        while p < num_points {
-            let entry = point_to_entry[p]
-            if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
-                fail Error.new("quantized attribute: unmapped point ${p}")
+        let mins = ap.quant_mins.view_of()
+        if nc == 3u64 {
+            let m0 = mins[0]
+            let m1 = mins[1]
+            let m2 = mins[2]
+            let p: u64 = 0
+            while p < num_points {
+                let entry = point_to_entry[p]
+                if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
+                    attr_fail("quantized attribute: unmapped point ${p}")?
+                }
+                let src_base = entry.to_u64() * 3u64
+                out.push_u32_le(std.f32.to_bits(pdata[src_base].to_f32() * delta + m0))
+                out.push_u32_le(std.f32.to_bits(pdata[src_base + 1u64].to_f32() * delta + m1))
+                out.push_u32_le(std.f32.to_bits(pdata[src_base + 2u64].to_f32() * delta + m2))
+                p = p + 1
             }
-            let src_base = entry.to_u64() * nc
-            let c: u64 = 0
-            while c < nc {
-                let q = ap.portable_data[src_base + c]
-                let val: f32 = q.to_f32() * delta + ap.quant_mins[c]
-                push_f32_le(mut out, val)
-                c = c + 1
+        } else if nc == 2u64 {
+            let m0 = mins[0]
+            let m1 = mins[1]
+            let p: u64 = 0
+            while p < num_points {
+                let entry = point_to_entry[p]
+                if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
+                    attr_fail("quantized attribute: unmapped point ${p}")?
+                }
+                let src_base = entry.to_u64() * 2u64
+                out.push_u32_le(std.f32.to_bits(pdata[src_base].to_f32() * delta + m0))
+                out.push_u32_le(std.f32.to_bits(pdata[src_base + 1u64].to_f32() * delta + m1))
+                p = p + 1
             }
-            p = p + 1
+        } else {
+            let p: u64 = 0
+            while p < num_points {
+                let entry = point_to_entry[p]
+                if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
+                    attr_fail("quantized attribute: unmapped point ${p}")?
+                }
+                let src_base = entry.to_u64() * nc
+                let c: u64 = 0
+                while c < nc {
+                    let q = pdata[src_base + c]
+                    let val: f32 = q.to_f32() * delta + mins[c]
+                    out.push_u32_le(std.f32.to_bits(val))
+                    c = c + 1
+                }
+                p = p + 1
+            }
         }
     } else if desc.seq_dec_type == SEQ_DEC_NORMALS {
         let ob = oct_box_new(ap.qbits.to_i32())?
@@ -1574,19 +1606,19 @@ priv fn materialize_attribute(
         while p < num_points {
             let entry = point_to_entry[p]
             if entry == INVALID_INDEX || entry.to_u64() >= num_entries {
-                fail Error.new("normal attribute: unmapped point ${p}")
+                attr_fail("normal attribute: unmapped point ${p}")?
             }
             let src_base = entry.to_u64() * 2u64
-            let s = ap.portable_data[src_base]
-            let t = ap.portable_data[src_base + 1u64]
+            let s = pdata[src_base]
+            let t = pdata[src_base + 1u64]
             let unit = oct_coords_to_unit_vec(ob, s, t)
-            push_f32_le(mut out, unit.0)
-            push_f32_le(mut out, unit.1)
-            push_f32_le(mut out, unit.2)
+            out.push_u32_le(std.f32.to_bits(unit.0))
+            out.push_u32_le(std.f32.to_bits(unit.1))
+            out.push_u32_le(std.f32.to_bits(unit.2))
             p = p + 1
         }
     } else {
-        fail Error.new("attribute: unknown sequential decoder type ${desc.seq_dec_type}")
+        attr_fail("attribute: unknown sequential decoder type ${desc.seq_dec_type}")?
     }
 
     Attribute {
@@ -1596,7 +1628,7 @@ priv fn materialize_attribute(
         num_components: desc.num_components,
         normalized: desc.normalized,
         byte_stride: desc.byte_stride,
-        data: move out,
+        data: out.into_vec(),
     }
 }
 
@@ -1867,10 +1899,13 @@ pub fn decode_attributes_budgeted(
 
         // Phase 1: Decode portable values for every attribute in this decoder.
         let portables: Vec<AttrPortable> = Vec.with_capacity<AttrPortable>(dec.attr_count)
+        let pos_in_this_dec = false
+        let pos_local_j: u64 = 0u64
         let j1: u64 = 0
         while j1 < dec.attr_count {
             let gidx = dec.attr_start + j1
             let desc = attrs[gidx]
+            let cur_pos_map = if pos_in_this_dec { point_to_entry.view_of() } else { pos_point_to_entry.view_of() }
             let ap = decode_portable_attr(
                 data,
                 mut b,
@@ -1885,7 +1920,7 @@ pub fn decode_attributes_budgeted(
                 has_first_pos,
                 pos_ready,
                 pos_valid,
-                pos_point_to_entry.view_of(),
+                cur_pos_map,
                 pos_portable.view_of(),
                 limits,
                 mut budget,
@@ -1895,10 +1930,10 @@ pub fn decode_attributes_budgeted(
                 if ap.has_portable && ap.portable_nc == 3u8 && desc.seq_dec_type != SEQ_DEC_NORMALS {
                     pos_valid = true
                     if !conn.is_sequential && (dk + 1u64 < num_decoders || j1 + 1u64 < dec.attr_count) {
-                        budget_charge_mul(mut budget, ap.portable_data.len(), 4u64, "parent position portable cache")?
-                        budget_charge_mul(mut budget, point_to_entry.len(), 4u64, "parent position point map cache")?
-                        pos_portable = ap.portable_data.clone()
-                        pos_point_to_entry = point_to_entry.clone()
+                        pos_portable = move ap.portable_data
+                        ap.portable_data = Vec.new<i32>()
+                        pos_in_this_dec = true
+                        pos_local_j = j1
                     }
                 }
             }
@@ -1933,10 +1968,13 @@ pub fn decode_attributes_budgeted(
             } catch {
                 _ => fail Error.new("decode_attributes: portable slot out of range"),
             }
-            let ap_bytes = ap.raw_data.len() + ap.portable_data.len() * 4u64
+            let use_pos_ov = pos_in_this_dec && j3 == pos_local_j
+            let ap_bytes = ap.raw_data.len() + (if use_pos_ov { 0u64 } else { ap.portable_data.len() * 4u64 })
             let att = materialize_attribute(
                 desc,
                 ap,
+                pos_portable.view_of(),
+                use_pos_ov,
                 conn.num_points.to_u64(),
                 num_entries,
                 point_to_entry.view_of(),
@@ -1946,7 +1984,13 @@ pub fn decode_attributes_budgeted(
             j3 = j3 + 1
         }
 
-        budget_release(mut budget, trav_bytes)
+        if pos_in_this_dec && dk + 1u64 < num_decoders {
+            let keep_bytes = point_to_entry.len() * 4u64
+            pos_point_to_entry = move point_to_entry
+            budget_release(mut budget, trav_bytes - keep_bytes)
+        } else {
+            budget_release(mut budget, trav_bytes)
+        }
         dk = dk + 1
     }
 

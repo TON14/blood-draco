@@ -1,0 +1,18 @@
+namespace draco_wasm_bench
+
+@export("draco_wasm_bench_decode")
+pub fn decode_bench(data: [u8]) -> i64 {
+    match try { draco.decode_mesh_default(data)? } {
+        .Ok(mesh) => {
+            let total: u64 = 20u64 + mesh.indices.len() * 4u64
+            let ak: u64 = 0u64
+            let alen = mesh.attributes.len()
+            while ak < alen {
+                total = total + 28u64 + mesh.attributes[ak].data.len()
+                ak = ak + 1u64
+            }
+            total.to_i64()
+        },
+        .Err(_) => -1i64,
+    }
+}

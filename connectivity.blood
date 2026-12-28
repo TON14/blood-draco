@@ -39,8 +39,14 @@ priv struct ValenceState {
     context_counters: Vec<u32>
 }
 
+@cold
+priv fn conn_fail(move msg: str) fails { Error } {
+    fail Error.new(move msg)
+}
+
 // --- Base CornerTable helpers ---
 
+@inline
 pub fn ct_next(c: u32) -> u32 {
     if c == INVALID_INDEX {
         return INVALID_INDEX
@@ -54,6 +60,7 @@ pub fn ct_next(c: u32) -> u32 {
     }
 }
 
+@inline
 pub fn ct_prev(c: u32) -> u32 {
     if c == INVALID_INDEX {
         return INVALID_INDEX
@@ -69,6 +76,7 @@ pub fn ct_prev(c: u32) -> u32 {
     }
 }
 
+@inline
 pub fn ct_face(c: u32) -> u32 {
     if c == INVALID_INDEX {
         INVALID_INDEX
@@ -118,19 +126,23 @@ pub fn ct_is_on_boundary(ct: CornerTable, v: u32) -> bool {
     }
 }
 
+@inline
 priv fn ct_get_left(ct: CornerTable, c: u32) -> u32 {
     ct_opp(ct, ct_prev(c))
 }
 
+@inline
 priv fn ct_get_right(ct: CornerTable, c: u32) -> u32 {
     ct_opp(ct, ct_next(c))
 }
 
+@inline
 priv fn ct_set_opposite_pair(mut ct: CornerTable, c0: u32, c1: u32) {
     ct.opposite_corners[c0.to_u64()] = c1
     ct.opposite_corners[c1.to_u64()] = c0
 }
 
+@inline
 priv fn ct_add_new_vertex(mut ct: CornerTable) -> u32 {
     let vid = ct.vertex_corners.len().to_u32()
     ct.vertex_corners.push(INVALID_INDEX)
@@ -186,14 +198,17 @@ pub fn act_leftmost(ct: CornerTable, act: AttrCornerTable, v: u32) -> u32 {
     }
 }
 
+@inline
 priv fn act_get_left(ct: CornerTable, act: AttrCornerTable, c: u32) -> u32 {
     act_opp(ct, act, ct_prev(c))
 }
 
+@inline
 priv fn act_get_right(ct: CornerTable, act: AttrCornerTable, c: u32) -> u32 {
     act_opp(ct, act, ct_next(c))
 }
 
+@inline
 priv fn act_is_on_boundary(ct: CornerTable, act: AttrCornerTable, v: u32) -> bool {
     let corner = act_leftmost(ct, act, v)
     if corner == INVALID_INDEX {
@@ -203,6 +218,7 @@ priv fn act_is_on_boundary(ct: CornerTable, act: AttrCornerTable, v: u32) -> boo
     }
 }
 
+@inline
 priv fn act_is_corner_on_seam(ct: CornerTable, act: AttrCornerTable, c: u32) -> bool {
     let v = ct_vertex(ct, c)
     if v == INVALID_INDEX || v.to_u64() >= act.is_vertex_on_seam.len() {
@@ -212,9 +228,10 @@ priv fn act_is_corner_on_seam(ct: CornerTable, act: AttrCornerTable, c: u32) -> 
     }
 }
 
+@inline
 priv fn pop_u32(mut v: Vec<u32>) -> u32 fails { Error } {
     if v.is_empty() {
-        fail Error.new("unexpected empty stack in connectivity decoder")
+        conn_fail("unexpected empty stack in connectivity decoder")?
     }
     let last = v.len() - 1
     let val = v[last]
@@ -490,11 +507,11 @@ priv fn valence_decode_symbol(mut st: ValenceState) -> u32 fails { Error } {
     }
     let ctx = st.active_context.to_u64()
     if ctx >= st.context_counters.len() {
-        fail Error.new("valence active context out of range")
+        conn_fail("valence active context out of range")?
     }
     let cnt = st.context_counters[ctx]
     if cnt == 0u32 {
-        fail Error.new("valence context symbol stream exhausted")
+        conn_fail("valence context symbol stream exhausted")?
     }
     let next_cnt = cnt - 1u32
     st.context_counters[ctx] = next_cnt
@@ -505,7 +522,7 @@ priv fn valence_decode_symbol(mut st: ValenceState) -> u32 fails { Error } {
         2u32 => TOPOLOGY_L,
         3u32 => TOPOLOGY_R,
         4u32 => TOPOLOGY_E,
-        _ => fail Error.new("invalid edgebreaker valence symbol id"),
+        _ => { conn_fail("invalid edgebreaker valence symbol id")?; 0u32 },
     }
     st.last_symbol = sym
     sym
@@ -513,7 +530,7 @@ priv fn valence_decode_symbol(mut st: ValenceState) -> u32 fails { Error } {
 
 priv fn valence_merge_vertices(mut st: ValenceState, dest: u32, src: u32) fails { Error } {
     if dest.to_u64() >= st.vertex_valences.len() || src.to_u64() >= st.vertex_valences.len() {
-        fail Error.new("valence merge vertex out of range")
+        conn_fail("valence merge vertex out of range")?
     }
     st.vertex_valences[dest.to_u64()] = st.vertex_valences[dest.to_u64()] + st.vertex_valences[src.to_u64()]
 }
@@ -681,12 +698,14 @@ priv fn build_attr_corner_table(
         }
     }
 
+    let rem_cap = if budget.used <= budget.limit { (budget.limit - budget.used) / 4u64 } else { 0u64 }
+    let vc_cap = std.num.min<u64>(std.num.min<u64>(ct.num_vertices.to_u64(), max_points.to_u64()), rem_cap)
     let act = AttrCornerTable {
         no_interior_seams,
         is_edge_on_seam,
         is_vertex_on_seam,
         corner_to_vertex,
-        vertex_corners: Vec.new<u32>(),
+        vertex_corners: Vec.with_capacity<u32>(vc_cap),
         num_vertices: 0u32,
     }
 
@@ -873,7 +892,7 @@ priv fn decode_edgebreaker_connectivity(
     let is_vert_hole = Vec.filled<u8>(max_verts_u64, 1u8)
 
     // Spirale Reversi DecodeConnectivity.
-    let active_stack = Vec.new<u32>()
+    let active_stack = Vec.with_capacity<u32>(std.num.min<u64>(num_faces.to_u64(), 256u64))
     let split_active = Map.new<u32, u32>()
     let splits_inserted: u64 = 0u64
     let splits_consumed: u64 = 0u64
@@ -1177,8 +1196,8 @@ priv fn decode_edgebreaker_connectivity(
         }
         for f in 0..num_faces {
             let c0 = f * 3u32
-            let c1 = ct_next(c0)
-            let c2 = ct_prev(c0)
+            let c1 = c0 + 1u32
+            let c2 = c0 + 2u32
             let face_corners: [u32; 3] = [c0, c1, c2]
             for k in 0..3 {
                 let cc = face_corners[k]
@@ -1186,7 +1205,7 @@ priv fn decode_edgebreaker_connectivity(
                 if opp == INVALID_INDEX {
                     for i in 0..num_attribute_data.to_u64() {
                         if budget.used > budget.limit || budget.limit - budget.used < 4u64 {
-                            fail Error.new("edgebreaker seam_lists: working memory limit exceeded")
+                            conn_fail("edgebreaker seam_lists: working memory limit exceeded")?
                         }
                         budget.used = budget.used + 4u64
                         seam_lists[i].push(cc)
@@ -1202,7 +1221,7 @@ priv fn decode_edgebreaker_connectivity(
                     attr_seam_decs[i] = dec
                     if seam_bit != 0u32 {
                         if budget.used > budget.limit || budget.limit - budget.used < 4u64 {
-                            fail Error.new("edgebreaker seam_lists: working memory limit exceeded")
+                            conn_fail("edgebreaker seam_lists: working memory limit exceeded")?
                         }
                         budget.used = budget.used + 4u64
                         seam_lists[i].push(cc)
@@ -1255,7 +1274,9 @@ priv fn decode_edgebreaker_connectivity(
     }
 
     budget_charge(mut budget, idx_bytes, "edgebreaker corner_to_point")?
-    let point_to_corner = Vec.new<u32>()
+    let pt_rem_cap = if budget.used <= budget.limit { (budget.limit - budget.used) / 4u64 } else { 0u64 }
+    let pt_cap = std.num.min<u64>(std.num.min<u64>(ct.num_vertices.to_u64(), limits.max_points.to_u64()), pt_rem_cap)
+    let point_to_corner = Vec.with_capacity<u32>(pt_cap)
     let corner_to_point = Vec.filled<u32>(num_corners_u64, INVALID_INDEX)
     let n_att = num_attribute_data.to_u64()
     for v in 0..ct.num_vertices {

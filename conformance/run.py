@@ -10,9 +10,11 @@ and emits a JSON report plus an optional Markdown summary.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -29,9 +31,9 @@ WASM_SMOKE_DIR = SCRIPT_DIR / "wasm_smoke"
 WASM_CHECK_SCRIPT = SCRIPT_DIR / "check_wasm_imports.py"
 EXTRACT_SCRIPT = SCRIPT_DIR / "draco_ref" / "extract_and_verify.py"
 
-ROOT_EXCLUDE_DIRS = {".git", ".blood", ".github", "conformance", "__pycache__"}
+ROOT_EXCLUDE_DIRS = {".git", ".blood", ".github", "bench", "conformance", "__pycache__"}
 ANY_EXCLUDE_DIRS = {".git", ".blood", "__pycache__"}
-EXCLUDE_FILES = {"conformance-report.json"}
+EXCLUDE_FILES = {"conformance-report.json", "bench-report.json"}
 EXCLUDE_SUFFIXES = {".wasm", ".o", ".so", ".a", ".pyc"}
 ORACLE_BUILD_FLAGS = {
     "cmake_build_type": "Release",
@@ -353,11 +355,24 @@ def copy_live_draco_sources(repo_root: Path, dest_dir: Path) -> None:
                 if name in (ROOT_EXCLUDE_DIRS if is_root else ANY_EXCLUDE_DIRS):
                     ignored.add(name)
             else:
-                if name in EXCLUDE_FILES or p.suffix in EXCLUDE_SUFFIXES:
+                if (
+                    name in EXCLUDE_FILES
+                    or p.suffix in EXCLUDE_SUFFIXES
+                    or name.endswith("_bench.blood")
+                    or (is_root and name == "package.lock")
+                ):
                     ignored.add(name)
         return ignored
 
     shutil.copytree(repo_root, dest_dir, ignore=_ignore)
+
+
+def prepare_temp_workspace_lock(repo_root: Path, ws_dir: Path, blood_bin: str) -> None:
+    lock_src = repo_root / "package.lock"
+    if lock_src.is_file():
+        shutil.copy2(lock_src, ws_dir / "package.lock")
+        print(f"[blood] fetching locked packages in temp workspace {ws_dir}")
+        run([blood_bin, "pkg", "fetch"], cwd=ws_dir)
 
 
 def build_blood_cli(
@@ -370,6 +385,7 @@ def build_blood_cli(
     )
     shutil.copytree(CLI_TEMPLATE_DIR, ws_dir / "cli")
     copy_live_draco_sources(repo_root, ws_dir / "draco")
+    prepare_temp_workspace_lock(repo_root, ws_dir, blood_bin)
 
     prof_flag = "--release" if profile == "release" else "--dev"
     print(f"[blood] building draco_oracle_cli ({profile}) against live {repo_root}")
@@ -390,6 +406,7 @@ def build_and_check_wasm_smoke(
         )
         shutil.copytree(WASM_SMOKE_DIR, ws_dir / "smoke")
         copy_live_draco_sources(repo_root, ws_dir / "draco")
+        prepare_temp_workspace_lock(repo_root, ws_dir, blood_bin)
         out_wasm.parent.mkdir(parents=True, exist_ok=True)
         if out_wasm.exists():
             out_wasm.unlink()
@@ -424,6 +441,187 @@ def build_and_check_wasm_smoke(
         text=True,
     )
     return proc.returncode
+
+
+def _mutate_blob(rng: random.Random, blobs: list[bytes], case_idx: int) -> bytes:
+    src = blobs[case_idx % len(blobs)]
+    buf = bytearray(src)
+    op = rng.randrange(7)
+    if op == 0 and len(buf) > 0:
+        # Truncate to random prefix
+        cut = rng.randrange(0, len(buf))
+        del buf[cut:]
+    elif op == 1 and len(buf) > 0:
+        # Single-byte bit flip
+        pos = rng.randrange(len(buf))
+        buf[pos] ^= 1 << rng.randrange(8)
+    elif op == 2 and len(buf) > 0:
+        # Boundary byte overwrite (0x00, 0xFF, 0x80, 0x7F, random)
+        pos = rng.randrange(len(buf))
+        buf[pos] = rng.choice((0x00, 0xFF, 0x80, 0x7F, 0x01, 0xC0, rng.randrange(256)))
+    elif op == 3 and len(buf) > 0:
+        # Multi-byte overwrite / varint continuation bomb
+        start = rng.randrange(len(buf))
+        span = min(rng.randint(2, 8), len(buf) - start)
+        fill = rng.choice((0x80, 0xFF, 0x00, None))
+        for k in range(span):
+            buf[start + k] = rng.randrange(256) if fill is None else fill
+    elif op == 4 and len(buf) >= 12:
+        # Mutate Draco v2.2 header / connectivity header fields
+        pos = rng.randrange(min(24, len(buf)))
+        buf[pos] = rng.choice((0, 1, 2, 3, 4, 0x80, 0xFF, rng.randrange(256)))
+    elif op == 5 and len(buf) > 1:
+        # Delete or insert small chunk
+        if rng.random() < 0.5:
+            pos = rng.randrange(len(buf))
+            span = min(rng.randint(1, 6), len(buf) - pos)
+            del buf[pos:pos + span]
+        else:
+            pos = rng.randrange(len(buf))
+            ins = bytes(rng.randrange(256) for _ in range(rng.randint(1, 6)))
+            buf[pos:pos] = ins
+    else:
+        # Splice two corpus blobs
+        other = blobs[rng.randrange(len(blobs))]
+        cut_a = rng.randrange(len(buf) + 1)
+        cut_b = rng.randrange(len(other) + 1)
+        buf = bytearray(buf[:cut_a] + other[cut_b:])
+    return bytes(buf)
+
+
+def _validate_drc0_bytes(data: bytes) -> str | None:
+    if len(data) < 20 or data[:4] != b"DRC0":
+        return "bad DRC0 header"
+    import struct as _struct
+    version, num_faces, num_points, num_attrs = _struct.unpack_from("<IIII", data, 4)
+    if version != 1:
+        return f"bad DRC0 version {version}"
+    off = 20
+    idx_bytes = num_faces * 12
+    if off + idx_bytes > len(data):
+        return "truncated indices"
+    off += idx_bytes
+    for ai in range(num_attrs):
+        if off + 28 > len(data):
+            return f"truncated attr header {ai}"
+        _, _, _, nc, _, stride, blen = _struct.unpack_from("<IIIIIII", data, off)
+        off += 28
+        if nc == 0 or stride == 0 or blen != num_points * stride or off + blen > len(data):
+            return f"bad attr {ai} layout"
+        off += blen
+    if off != len(data):
+        return "trailing bytes in DRC0"
+    return None
+
+
+def run_mutation_fuzz(
+    cli_bin: Path,
+    blobs_dir: Path,
+    cases: int,
+    seed: int,
+    timeout_s: float,
+    tmp_root: Path,
+) -> dict:
+    blob_paths = sorted(blobs_dir.glob("*.drc"))
+    if not blob_paths:
+        raise RuntimeError(f"no .drc blobs found for mutation fuzzing in {blobs_dir}")
+    # Deduplicate by SHA-256 in deterministic sorted-name order
+    seen_sha: set[str] = set()
+    unique_blobs: list[bytes] = []
+    for bp in blob_paths:
+        raw = bp.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        if sha not in seen_sha:
+            seen_sha.add(sha)
+            unique_blobs.append(raw)
+
+    rng = random.Random(seed)
+    mutated = [_mutate_blob(rng, unique_blobs, i) for i in range(cases)]
+    fuzz_dir = tmp_root / "fuzz"
+    fuzz_dir.mkdir(parents=True, exist_ok=True)
+    workers = min(8, max(1, os.cpu_count() or 4))
+
+    def _run_one(item: tuple[int, bytes]) -> tuple[str, dict | None]:
+        idx, payload = item
+        in_p = fuzz_dir / f"m_{idx}.drc"
+        out_p = fuzz_dir / f"m_{idx}.bin"
+        try:
+            in_p.write_bytes(payload)
+            proc = subprocess.run(
+                [str(cli_bin), str(in_p), str(out_p)],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=timeout_s,
+            )
+            if proc.returncode == 0:
+                if not out_p.is_file():
+                    return "real_crash", {"name": f"fuzz_{idx}", "reason": "exit=0 without output file"}
+                err = _validate_drc0_bytes(out_p.read_bytes())
+                if err is not None:
+                    return "real_crash", {"name": f"fuzz_{idx}", "reason": f"exit=0 invalid DRC0: {err}"}
+                return "ok", None
+            stderr = proc.stderr
+            trap_lines = [ln for ln in stderr.splitlines() if ln.startswith("blood trap:")]
+            if (
+                proc.returncode == 101
+                and stderr.startswith("decode err: ")
+                and len(trap_lines) == 1
+                and trap_lines[0].startswith("blood trap: assertion_failed in draco_oracle_cli:draco_oracle_cli.main")
+            ):
+                return "clean_err", None
+            snippet = stderr.strip().replace("\n", " | ")[:180]
+            return "real_crash", {"name": f"fuzz_{idx}", "reason": f"rc={proc.returncode}: {snippet}"}
+        except subprocess.TimeoutExpired:
+            return "timeout", {"name": f"fuzz_{idx}", "reason": f"timeout after {timeout_s}s"}
+        finally:
+            if in_p.exists():
+                in_p.unlink()
+            if out_p.exists():
+                out_p.unlink()
+
+    ok_count = 0
+    clean_err_count = 0
+    real_crashes = 0
+    timeouts = 0
+    failures: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for kind, fail_info in ex.map(_run_one, enumerate(mutated)):
+            if kind == "ok":
+                ok_count += 1
+            elif kind == "clean_err":
+                clean_err_count += 1
+            elif kind == "timeout":
+                timeouts += 1
+                if fail_info is not None:
+                    failures.append(fail_info)
+            else:
+                real_crashes += 1
+                if fail_info is not None:
+                    failures.append(fail_info)
+
+    passed = ok_count + clean_err_count
+    failed = real_crashes + timeouts
+    print(
+        f"[fuzz] {cases} mutated blobs (seed={seed}, unique_seeds={len(unique_blobs)}): "
+        f"ok={ok_count} clean_err={clean_err_count} real_crashes={real_crashes} timeouts={timeouts}"
+    )
+    return {
+        "name": "mutation_fuzz",
+        "status": "PASS" if (failed == 0 and passed == cases) else "FAIL",
+        "seed": seed,
+        "unique_seed_blobs": len(unique_blobs),
+        "total": cases,
+        "passed": passed,
+        "ok": ok_count,
+        "clean_err": clean_err_count,
+        "real_crashes": real_crashes,
+        "timeouts": timeouts,
+        "failed": failed,
+        "skipped": 0,
+        "false_accepts": 0,
+        "failures": failures,
+    }
 
 
 def render_markdown_summary(report: dict) -> str:
@@ -461,6 +659,13 @@ def render_markdown_summary(report: dict) -> str:
                 f"**{s['total']}** bufferViews, **{vol['golden_bytes']:,}** decoded bytes, "
                 f"**{vol['faces']:,}** faces, **{vol['points']:,}** points, "
                 f"**{vol['attributes']:,}** attributes",
+            ])
+        if s.get("name") == "mutation_fuzz":
+            lines.extend([
+                "",
+                f"- `mutation_fuzz` (seed `{s['seed']}`, `{s['unique_seed_blobs']}` unique seeds): "
+                f"`ok={s['ok']}`, `clean_err={s['clean_err']}`, "
+                f"`real_crashes={s['real_crashes']}`, `timeouts={s['timeouts']}`",
             ])
         for item in s.get("failures", [])[:20]:
             lines.append(f"  - FAIL `{item['name']}`: {item['reason']}")
@@ -503,6 +708,14 @@ def main() -> int:
         default=None,
         help="Build conformance/wasm_smoke against live repo sources, check 0 imports, and exit.",
     )
+    ap.add_argument(
+        "--fuzz-cases",
+        type=int,
+        default=1500,
+        help="Number of deterministic mutated .drc blobs to fuzz (0 disables fuzzing).",
+    )
+    ap.add_argument("--fuzz-seed", type=int, default=20261228)
+    ap.add_argument("--fuzz-timeout-s", type=float, default=5.0)
     args = ap.parse_args()
 
     repo_root = args.repo_root.resolve()
@@ -620,20 +833,39 @@ def main() -> int:
             "decoded_totals": ext.get("totals"),
             "failures": failures,
         }
+        suites = [suite]
+        all_ok = suite_ok
+        if args.fuzz_cases > 0:
+            fuzz_suite = run_mutation_fuzz(
+                cli_bin,
+                extract_work_dir / "blobs",
+                args.fuzz_cases,
+                args.fuzz_seed,
+                args.fuzz_timeout_s,
+                tmp_root,
+            )
+            suites.append(fuzz_suite)
+            all_ok = all_ok and (fuzz_suite["status"] == "PASS")
+
+        tot_total = sum(int(s["total"]) for s in suites)
+        tot_passed = sum(int(s["passed"]) for s in suites)
+        tot_failed = sum(int(s["failed"]) for s in suites)
+        tot_skipped = sum(int(s["skipped"]) for s in suites)
+        tot_false_accepts = sum(int(s["false_accepts"]) for s in suites)
         report = {
             "repo": REPO_SLUG,
             "commit": commit,
             "blood_version": blood_version,
             "pinned_commits": pins,
-            "suites": [suite],
+            "suites": suites,
             "totals": {
-                "total": total,
-                "passed": passed,
-                "failed": reported_failed,
-                "skipped": skipped,
-                "false_accepts": false_accepts,
+                "total": tot_total,
+                "passed": tot_passed,
+                "failed": tot_failed,
+                "skipped": tot_skipped,
+                "false_accepts": tot_false_accepts,
             },
-            "overall_status": "PASS" if suite_ok else "FAIL",
+            "overall_status": "PASS" if all_ok else "FAIL",
         }
 
         report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -645,7 +877,7 @@ def main() -> int:
             args.summary.write_text(render_markdown_summary(report), encoding="utf-8")
             print(f"[summary] wrote {args.summary}")
 
-        return 0 if suite_ok else 1
+        return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

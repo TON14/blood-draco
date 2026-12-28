@@ -1,0 +1,14 @@
+Package {
+    name: "draco_wasm_bench"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "draco" }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: ["draco_wasm_bench_decode"]
+        common: Link {
+            ld_flags: ["--export-memory"]
+        }
+    }
+}

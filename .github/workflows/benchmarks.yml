@@ -1,0 +1,115 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  schedule:
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: v0.0.25
+  BLOOD_URL: https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+  BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Read pinned upstream commits
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          pins = json.load(open("conformance/pinned-commits.json", encoding="utf-8"))
+          for key, out_name in (("draco", "draco_commit"), ("glTF-Sample-Assets", "assets_commit")):
+              sha = pins[key]["commit"]
+              if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise SystemExit(f"invalid 40-hex commit SHA for {key}: {sha!r}")
+              print(f"{out_name}={sha}")
+          PY
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.blood/toolchains/${{ env.BLOOD_VERSION }}
+          key: blood-linux-x86_64-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+
+      - name: Install Blood toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          tc_dir="$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          if [[ ! -x "$tc_dir/blood" ]]; then
+            tmp_tar="$RUNNER_TEMP/blood-${BLOOD_VERSION}.tar.gz"
+            curl -fsSL "$BLOOD_URL" -o "$tmp_tar"
+            echo "${BLOOD_SHA256}  ${tmp_tar}" | sha256sum -c -
+            mkdir -p "$tc_dir"
+            tar -xzf "$tmp_tar" -C "$tc_dir"
+            rm -f "$tmp_tar"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
+
+      - name: Cache pinned upstream checkouts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/upstreams
+          key: upstreams-${{ runner.os }}-${{ steps.pins.outputs.draco_commit }}-${{ steps.pins.outputs.assets_commit }}-${{ hashFiles('conformance/pinned-commits.json') }}
+
+      - name: Cache libdraco.a Release build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/draco-build
+          key: draco-build-${{ runner.os }}-${{ steps.pins.outputs.draco_commit }}-o3-no-fma
+
+      - name: Run benchmark suite (blood-bench-v1)
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          python3 bench/run.py \
+            --fetch \
+            --cache-dir "$RUNNER_TEMP/upstreams" \
+            --draco-build-dir "$RUNNER_TEMP/draco-build" \
+            --out bench-report.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bench-report
+          path: bench-report.json
+          if-no-files-found: warn

@@ -801,3 +801,104 @@ test "draco edgebreaker duplicate and leftover topology splits rejected" {
     dt_push_bytes(mut uncons, sf.view_of())
     dt_expect_err_contains(uncons, Limits.default(), "unconsumed active topology splits")
 }
+
+test "draco split connectivity and attributes APIs plus color and texcoord" {
+    // 1. Call decode_connectivity + decode_attributes directly on TRAV_STANDARD tetrahedron.
+    let tet = dt_build_tet_standard()
+    let b = buf_new(0u64)
+    let hdr = parse_header(tet, mut b)?
+    let conn = decode_connectivity(tet, mut b, hdr, Limits.default())?
+    assert conn.num_faces == 4u32
+    assert conn.num_points == 4u32
+    let attrs = decode_attributes(tet, mut b, conn, Limits.default())?
+    assert attrs.len() == 1
+    assert attrs[0].att_type == ATT_TYPE_POSITION
+    assert attrs[0].data.len() == 24
+
+    // 2. Round-trip ATT_TYPE_COLOR and ATT_TYPE_TEX_COORD descriptors.
+    let ct_mesh = Vec.new<u8>()
+    dt_push_seq_tri(mut ct_mesh)
+    ct_mesh.push(1u8) // 1 decoder
+    dt_push_varint_u64(mut ct_mesh, 2u64)
+    dt_push_attr_desc(mut ct_mesh, ATT_TYPE_COLOR, DT_UINT8, 4u8, 10u64)
+    dt_push_attr_desc(mut ct_mesh, ATT_TYPE_TEX_COORD, DT_UINT16, 2u8, 11u64)
+    ct_mesh.push(SEQ_DEC_INTEGER)
+    ct_mesh.push(SEQ_DEC_INTEGER)
+    ct_mesh.push((-1i8).to_u8())
+    dt_push_uncompressed_syms(mut ct_mesh, 1u8, [2u32, 4, 6, 8, 2, 4, 6, 8, 2, 4, 6, 8])
+    ct_mesh.push((-1i8).to_u8())
+    dt_push_uncompressed_syms(mut ct_mesh, 1u8, [0u32, 2, 4, 6, 8, 10])
+    let m_ct = decode_mesh_default(ct_mesh)?
+    assert m_ct.attributes.len() == 2
+    assert m_ct.attributes[0].att_type == ATT_TYPE_COLOR
+    assert m_ct.attributes[1].att_type == ATT_TYPE_TEX_COORD
+}
+
+test "draco unsupported wire constants rejected cleanly" {
+    let lim = Limits.default()
+
+    // TRAV_PREDICTIVE
+    let bad_trav = Vec.new<u8>()
+    dt_push_header(mut bad_trav, ENC_METHOD_EDGEBREAKER)
+    bad_trav.push(TRAV_PREDICTIVE)
+    dt_expect_err_contains(bad_trav, lim, "unsupported edgebreaker traversal type")
+
+    // PRED_MULTI_PARALLELOGRAM and PRED_TEX_COORDS_DEPRECATED
+    let base_mp = Vec.new<u8>()
+    dt_push_seq_tri(mut base_mp)
+    base_mp.push(1u8)
+    dt_push_varint_u64(mut base_mp, 1u64)
+    dt_push_attr_desc(mut base_mp, ATT_TYPE_POSITION, DT_INT16, 3u8, 0u64)
+    base_mp.push(SEQ_DEC_INTEGER)
+    base_mp.push(PRED_MULTI_PARALLELOGRAM.to_u8())
+    base_mp.push(XFORM_WRAP.to_u8())
+    // Note: sequential falls back to DIFFERENCE for non-geometric schemes; test via edgebreaker!
+    let eb_bad_pred = Vec.new<u8>()
+    dt_push_header(mut eb_bad_pred, ENC_METHOD_EDGEBREAKER)
+    eb_bad_pred.push(TRAV_STANDARD)
+    dt_push_varint_u64(mut eb_bad_pred, 4u64)
+    dt_push_varint_u64(mut eb_bad_pred, 4u64)
+    eb_bad_pred.push(0u8)
+    dt_push_varint_u64(mut eb_bad_pred, 3u64)
+    dt_push_varint_u64(mut eb_bad_pred, 0u64)
+    dt_push_varint_u64(mut eb_bad_pred, 0u64)
+    let sb = Vec.new<u8>()
+    let bp: u64 = 0u64
+    dt_push_lsb_bits(mut sb, mut bp, TOPOLOGY_E, 3u32)
+    dt_push_lsb_bits(mut sb, mut bp, TOPOLOGY_R, 3u32)
+    dt_push_lsb_bits(mut sb, mut bp, TOPOLOGY_C, 1u32)
+    dt_push_varint_u64(mut eb_bad_pred, sb.len())
+    dt_push_bytes(mut eb_bad_pred, sb.view_of())
+    let sf = dt_encode_rans_bits([1u32], 128u8)
+    dt_push_bytes(mut eb_bad_pred, sf.view_of())
+    eb_bad_pred.push(1u8)
+    eb_bad_pred.push((-1i8).to_u8())
+    eb_bad_pred.push(ATT_DEC_VERTEX)
+    eb_bad_pred.push(ATT_TRAV_DEPTH_FIRST)
+    dt_push_varint_u64(mut eb_bad_pred, 1u64)
+    dt_push_attr_desc(mut eb_bad_pred, ATT_TYPE_POSITION, DT_INT16, 3u8, 0u64)
+    eb_bad_pred.push(SEQ_DEC_INTEGER)
+    eb_bad_pred.push(PRED_MULTI_PARALLELOGRAM.to_u8())
+    eb_bad_pred.push(XFORM_WRAP.to_u8())
+    dt_expect_err_contains(eb_bad_pred, lim, "unsupported prediction scheme")
+
+    eb_bad_pred[eb_bad_pred.len() - 2] = PRED_TEX_COORDS_DEPRECATED.to_u8()
+    dt_expect_err_contains(eb_bad_pred, lim, "unsupported prediction scheme")
+
+    // XFORM_DELTA on non-normal attribute
+    let bad_xd = base_mp.clone()
+    bad_xd[bad_xd.len() - 2] = PRED_DIFFERENCE.to_u8()
+    bad_xd[bad_xd.len() - 1] = XFORM_DELTA.to_u8()
+    dt_expect_err_contains(bad_xd, lim, "unsupported prediction transform")
+
+    // XFORM_OCTAHEDRON_LEGACY on normal attribute
+    let bad_ol = Vec.new<u8>()
+    dt_push_seq_tri(mut bad_ol)
+    bad_ol.push(1u8)
+    dt_push_varint_u64(mut bad_ol, 1u64)
+    dt_push_attr_desc(mut bad_ol, ATT_TYPE_NORMAL, DT_FLOAT32, 3u8, 0u64)
+    bad_ol.push(SEQ_DEC_NORMALS)
+    bad_ol.push(PRED_DIFFERENCE.to_u8())
+    bad_ol.push(XFORM_OCTAHEDRON_LEGACY.to_u8())
+    dt_expect_err_contains(bad_ol, lim, "unsupported prediction transform")
+}

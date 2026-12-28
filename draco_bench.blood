@@ -1,0 +1,540 @@
+namespace draco
+
+// Statistical benchmarks for blood-draco hot paths (std.perf.Bencher).
+// Builds compact deterministic Draco v2.2 streams in-memory (100% original synthetic fixtures).
+
+priv fn db_push_varint_u64(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while true {
+        let byte = (v & 0x7Fu64).to_u8()
+        v = v >> 7
+        if v == 0u64 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+priv fn db_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn db_push_u24_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+}
+
+priv fn db_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn db_push_i32_le(mut out: Vec<u8>, v: i32) {
+    db_push_u32_le(mut out, v.to_u32())
+}
+
+priv fn db_push_f32_le(mut out: Vec<u8>, v: f32) {
+    db_push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+priv fn db_push_bytes(mut out: Vec<u8>, src: [u8]) {
+    for byte in src {
+        out.push(byte)
+    }
+}
+
+priv fn db_push_header(mut out: Vec<u8>, enc_method: u8) {
+    out.push(68u8)
+    out.push(82u8)
+    out.push(65u8)
+    out.push(67u8)
+    out.push(79u8)
+    out.push(2u8)
+    out.push(2u8)
+    out.push(ENC_TYPE_TRIANGULAR_MESH)
+    out.push(enc_method)
+    db_push_u16_le(mut out, 0u16)
+}
+
+priv fn db_push_lsb_bits(mut dst: Vec<u8>, mut bit_pos: u64, value: u32, nbits: u32) {
+    let k: u32 = 0u32
+    while k < nbits {
+        let byte_idx = bit_pos >> 3
+        let shift = (bit_pos & 7u64).to_u8()
+        if byte_idx >= dst.len() {
+            dst.resize_u8(byte_idx + 1u64, 0u8)
+        }
+        if ((value >> k) & 1u32) != 0u32 {
+            dst[byte_idx] = dst[byte_idx] | (1u8 << shift)
+        }
+        bit_pos = bit_pos + 1u64
+        k = k + 1u32
+    }
+}
+
+priv fn db_write_tail_state(mut buf: Vec<u8>, state: u32, l_base: u32, allow_4b: bool) {
+    let s = state - l_base
+    if s < (1u32 << 6) {
+        buf.push(s.to_u8())
+    } else if s < (1u32 << 14) {
+        db_push_u16_le(mut buf, ((1u32 << 14) + s).to_u16())
+    } else if s < (1u32 << 22) {
+        db_push_u24_le(mut buf, (2u32 << 22) + s)
+    } else {
+        assert allow_4b
+        db_push_u32_le(mut buf, (3u32 << 30) + s)
+    }
+}
+
+priv fn db_encode_rans_bits(bits: [u32], prob_zero: u8) -> Vec<u8> {
+    let p0 = prob_zero.to_u32()
+    let p = 256u32 - p0
+    let state: u32 = 4096u32
+    let raw = Vec.new<u8>()
+    let i = bits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let val = bits[i]
+        let l_s = if val != 0u32 { p } else { p0 }
+        let threshold = 4096u32 * l_s
+        if state >= threshold {
+            raw.push((state & 0xFFu32).to_u8())
+            state = state >> 8
+        }
+        let quot = state / l_s
+        let rem = state % l_s
+        state = quot * 256u32 + rem + (if val != 0u32 { 0u32 } else { p })
+    }
+    db_write_tail_state(mut raw, state, 4096u32, false)
+    let out = Vec.new<u8>()
+    out.push(prob_zero)
+    db_push_varint_u64(mut out, raw.len())
+    db_push_bytes(mut out, raw.view_of())
+    out
+}
+
+priv fn db_encode_prob_table(mut out: Vec<u8>, probs: [u32]) {
+    db_push_varint_u64(mut out, probs.len())
+    let i: u64 = 0u64
+    while i < probs.len() {
+        let prob = probs[i]
+        if prob == 0u32 {
+            let offset: u64 = 0u64
+            while offset < 63u64 && i + offset + 1u64 < probs.len() && probs[i + offset + 1u64] == 0u32 {
+                offset = offset + 1u64
+            }
+            out.push(((offset << 2) | 3u64).to_u8())
+            i = i + offset + 1u64
+        } else {
+            let extra: u32 = 0u32
+            if prob >= (1u32 << 6) {
+                extra = extra + 1u32
+                if prob >= (1u32 << 14) {
+                    extra = extra + 1u32
+                }
+            }
+            out.push((((prob << 2) | extra) & 0xFFu32).to_u8())
+            let k: u32 = 0u32
+            while k < extra {
+                out.push(((prob >> (8u32 * (k + 1u32) - 2u32)) & 0xFFu32).to_u8())
+                k = k + 1u32
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn db_encode_raw_symbols_inner(syms: [u32], probs: [u32], mbl: u32) -> Vec<u8> {
+    let pb = std.num.clamp((3u32 * mbl) / 2u32, 12u32, 20u32)
+    let rans_precision: u32 = 1u32 << pb
+    let l_base: u32 = rans_precision << 2
+    let cums = Vec.filled<u32>(probs.len(), 0u32)
+    let cum: u32 = 0u32
+    let ci: u64 = 0u64
+    while ci < probs.len() {
+        cums[ci] = cum
+        cum = cum + probs[ci]
+        ci = ci + 1u64
+    }
+    assert cum == rans_precision
+    let raw = Vec.new<u8>()
+    let state = l_base
+    let i = syms.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let s = syms[i].to_u64()
+        let p = probs[s]
+        let threshold = 1024u32 * p
+        while state >= threshold {
+            raw.push((state & 0xFFu32).to_u8())
+            state = state >> 8
+        }
+        state = (state / p) * rans_precision + (state % p) + cums[s]
+    }
+    db_write_tail_state(mut raw, state, l_base, true)
+    let out = Vec.new<u8>()
+    db_encode_prob_table(mut out, probs)
+    db_push_varint_u64(mut out, raw.len())
+    db_push_bytes(mut out, raw.view_of())
+    out
+}
+
+priv fn db_encode_raw_symbols(syms: [u32], probs: [u32], mbl: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(1u8)
+    out.push(mbl.to_u8())
+    let inner = db_encode_raw_symbols_inner(syms, probs, mbl)
+    db_push_bytes(mut out, inner.view_of())
+    out
+}
+
+priv fn db_encode_tagged_symbols(tags: [u32], tag_probs: [u32], vals: [u32], nc: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(0u8)
+    let tag_enc = db_encode_raw_symbols_inner(tags, tag_probs, 5u32)
+    db_push_bytes(mut out, tag_enc.view_of())
+    let bits = Vec.new<u8>()
+    let bp: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < tags.len() {
+        let nb = tags[ti]
+        let c: u64 = 0u64
+        while c < nc {
+            db_push_lsb_bits(mut bits, mut bp, vals[ti * nc + c], nb)
+            c = c + 1u64
+        }
+        ti = ti + 1u64
+    }
+    db_push_bytes(mut out, bits.view_of())
+    out
+}
+
+priv fn db_push_attr_desc(mut out: Vec<u8>, att_type: u8, data_type: u8, nc: u8, uid: u64) {
+    out.push(att_type)
+    out.push(data_type)
+    out.push(nc)
+    out.push(0u8)
+    db_push_varint_u64(mut out, uid)
+}
+
+// Build a deterministic quantized POSITION + NORMAL attribute block for `num_verts` vertices.
+priv fn db_push_pos_norm_attrs(mut b: Vec<u8>, num_verts: u64, is_seq: bool) {
+    b.push(1u8) // num_decoders
+    if !is_seq {
+        b.push((-1i8).to_u8()) // att_data_id
+        b.push(ATT_DEC_VERTEX)
+        b.push(ATT_TRAV_DEPTH_FIRST)
+    }
+    db_push_varint_u64(mut b, 2u64) // POSITION + NORMAL
+    db_push_attr_desc(mut b, ATT_TYPE_POSITION, DT_FLOAT32, 3u8, 0u64)
+    db_push_attr_desc(mut b, ATT_TYPE_NORMAL, DT_FLOAT32, 3u8, 1u64)
+    b.push(SEQ_DEC_QUANTIZATION)
+    b.push(SEQ_DEC_NORMALS)
+
+    // POSITION: PRED_DIFFERENCE + XFORM_WRAP, compressed RAW rANS (32-symbol alphabet, mbl=5).
+    b.push(PRED_DIFFERENCE.to_u8())
+    b.push(XFORM_WRAP.to_u8())
+    let n_pos = num_verts * 3u64
+    let pos_syms = Vec.with_capacity<u32>(n_pos)
+    let pos_probs = Vec.filled<u32>(32u64, 128u32)
+    let pi: u64 = 0u64
+    while pi < n_pos {
+        pos_syms.push(((pi * 7u64 + 3u64) & 31u64).to_u32())
+        pi = pi + 1u64
+    }
+    b.push(1u8) // compressed
+    let pos_enc = db_encode_raw_symbols(pos_syms.view_of(), pos_probs.view_of(), 5u32)
+    db_push_bytes(mut b, pos_enc.view_of())
+    db_push_i32_le(mut b, 0i32) // min_val
+    db_push_i32_le(mut b, 2047i32) // max_val
+
+    // NORMAL: PRED_DIFFERENCE + XFORM_OCTAHEDRON_CANONICALIZED, compressed RAW rANS (32-symbol alphabet, mbl=5).
+    b.push(PRED_DIFFERENCE.to_u8())
+    b.push(XFORM_OCTAHEDRON_CANONICALIZED.to_u8())
+    let n_nrm = num_verts * 2u64
+    let nrm_syms = Vec.with_capacity<u32>(n_nrm)
+    let nrm_probs = Vec.filled<u32>(32u64, 128u32)
+    let ni: u64 = 0u64
+    while ni < n_nrm {
+        nrm_syms.push(((ni * 11u64 + 5u64) & 31u64).to_u32())
+        ni = ni + 1u64
+    }
+    b.push(1u8) // compressed
+    let nrm_enc = db_encode_raw_symbols(nrm_syms.view_of(), nrm_probs.view_of(), 5u32)
+    db_push_bytes(mut b, nrm_enc.view_of())
+    db_push_i32_le(mut b, 127i32) // max_q = 2^7 - 1
+    db_push_i32_le(mut b, 63i32) // center = 63
+
+    // Phase 2 transform data: POSITION quantization (mins, range, qbits=11), NORMAL (qbits=7).
+    db_push_f32_le(mut b, -1.0f32)
+    db_push_f32_le(mut b, -1.0f32)
+    db_push_f32_le(mut b, -1.0f32)
+    db_push_f32_le(mut b, 2.0f32)
+    b.push(11u8)
+    b.push(7u8)
+}
+
+priv fn db_build_sequential_quantized(num_faces: u64) -> Vec<u8> {
+    let num_points = num_faces + 2u64
+    let b = Vec.new<u8>()
+    db_push_header(mut b, ENC_METHOD_SEQUENTIAL)
+    db_push_varint_u64(mut b, num_faces)
+    db_push_varint_u64(mut b, num_points)
+    b.push(0u8) // compressed delta indices
+
+    let idx_syms = Vec.with_capacity<u32>(num_faces * 3u64)
+    let last: i64 = 0
+    let f: u64 = 0u64
+    while f < num_faces {
+        let a = f.to_i64()
+        let c0 = a
+        let c1 = a + 1
+        let c2 = a + 2
+        let corners: [i64; 3] = [c0, c1, c2]
+        let k: u64 = 0u64
+        while k < 3u64 {
+            let diff = corners[k] - last
+            let enc = if diff >= 0 { (diff * 2).to_u32() } else { ((-diff) * 2 + 1).to_u32() }
+            idx_syms.push(enc)
+            last = corners[k]
+            k = k + 1u64
+        }
+        f = f + 1u64
+    }
+    let idx_probs = Vec.filled<u32>(8u64, 512u32)
+    let idx_enc = db_encode_raw_symbols(idx_syms.view_of(), idx_probs.view_of(), 3u32)
+    db_push_bytes(mut b, idx_enc.view_of())
+    db_push_pos_norm_attrs(mut b, num_points, true)
+    b
+}
+
+// Build an open triangle strip of `num_faces` (`E` followed by alternating `R, R, L, R, R, R, L...`).
+// Using `TRAV_STANDARD` or `TRAV_VALENCE`.
+priv fn db_build_edgebreaker_strip(num_faces: u64, use_valence: bool) -> Vec<u8> {
+    let num_verts = num_faces + 2u64
+    let b = Vec.new<u8>()
+    db_push_header(mut b, ENC_METHOD_EDGEBREAKER)
+    b.push(if use_valence { TRAV_VALENCE } else { TRAV_STANDARD })
+    db_push_varint_u64(mut b, num_verts)
+    db_push_varint_u64(mut b, num_faces)
+    b.push(0u8) // num_attribute_data
+    db_push_varint_u64(mut b, num_faces) // num_encoded_symbols
+    db_push_varint_u64(mut b, 0u64) // num_encoded_split_symbols
+    db_push_varint_u64(mut b, 0u64) // num_splits
+
+    if !use_valence {
+        let sym_bytes = Vec.new<u8>()
+        let bp: u64 = 0u64
+        db_push_lsb_bits(mut sym_bytes, mut bp, TOPOLOGY_E, 3u32)
+        let i: u64 = 1u64
+        while i < num_faces {
+            let sym = if (i % 5u64) == 0u64 { TOPOLOGY_L } else { TOPOLOGY_R }
+            db_push_lsb_bits(mut sym_bytes, mut bp, sym, 3u32)
+            i = i + 1u64
+        }
+        db_push_varint_u64(mut b, sym_bytes.len())
+        db_push_bytes(mut b, sym_bytes.view_of())
+    }
+
+    let sf = db_encode_rans_bits([0u32], 128u8)
+    db_push_bytes(mut b, sf.view_of())
+
+    if use_valence {
+        // Simulate exact valence context assignment for E, R, R, R, R, L, ...
+        let ctx_syms: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(6u64)
+        let c_i: u64 = 0u64
+        while c_i < 6u64 {
+            ctx_syms.push(Vec.new<u32>())
+            c_i = c_i + 1u64
+        }
+        // Track active edge (v_next, v_prev) valences: E initializes all 3 to 2.
+        let v_next: i64 = 2
+        let v_prev: i64 = 2
+        let active_ctx: u64 = 0u64
+        let step: u64 = 1u64
+        while step < num_faces {
+            let is_left = (step % 5u64) == 0u64
+            let sym_id = if is_left { 2u32 } else { 3u32 }
+            ctx_syms[active_ctx].push(sym_id)
+            if is_left {
+                // L: opp=corner+1 (new v=2), l=corner (v_next+1), r=corner+2 (v_prev+1)
+                let new_v_next = 2
+                let new_v_prev = v_prev + 1
+                v_next = new_v_next
+                v_prev = new_v_prev
+            } else {
+                // R: opp=corner+2 (new v=2), l=corner+1 (v_next+1), r=corner (v_prev+1)
+                let new_v_next = v_next + 1
+                let new_v_prev = 2
+                v_next = new_v_next
+                v_prev = new_v_prev
+            }
+            let clamped = std.num.clamp<i64>(v_next, 2, 7)
+            active_ctx = (clamped - 2).to_u64()
+            step = step + 1u64
+        }
+        let k: u64 = 0u64
+        while k < 6u64 {
+            let fwd = ctx_syms[k].view_of()
+            db_push_varint_u64(mut b, fwd.len())
+            if fwd.len() > 0u64 {
+                let rev = Vec.with_capacity<u32>(fwd.len())
+                let ri = fwd.len()
+                while ri > 0u64 {
+                    ri = ri - 1u64
+                    rev.push(fwd[ri])
+                }
+                let probs = [0u32, 0u32, 1024u32, 3072u32]
+                let enc = db_encode_raw_symbols(rev.view_of(), probs, 2u32)
+                db_push_bytes(mut b, enc.view_of())
+            }
+            k = k + 1u64
+        }
+    }
+
+    db_push_pos_norm_attrs(mut b, num_verts, false)
+    b
+}
+
+priv fn db_checksum_mesh(mesh: Mesh) -> u64 {
+    let h: u64 = mesh.num_faces.to_u64() ^ (mesh.num_points.to_u64() << 16)
+    let ilen = mesh.indices.len()
+    if ilen > 0u64 {
+        h = h ^ mesh.indices[0].to_u64() ^ (mesh.indices[ilen - 1u64].to_u64() << 8)
+    }
+    for att in mesh.attributes {
+        let dlen = att.data.len()
+        h = h.wrapping_mul(1099511628211u64) ^ dlen
+        if dlen > 0u64 {
+            h = h ^ att.data[0].to_u64() ^ (att.data[dlen - 1u64].to_u64() << 4)
+        }
+    }
+    h
+}
+
+priv fn db_decoded_bytes(mesh: Mesh) -> u64 {
+    let total = mesh.indices.len() * 4u64
+    for att in mesh.attributes {
+        total = total + att.data.len()
+    }
+    total
+}
+
+pub fn bench_rans_decode_raw(mut b: std.perf.Bencher) -> u64 {
+    let num_syms: u64 = 16384u64
+    let probs = Vec.filled<u32>(32u64, 128u32)
+    let syms = Vec.with_capacity<u32>(num_syms)
+    let i: u64 = 0u64
+    while i < num_syms {
+        syms.push(((i * 13u64 + 7u64) & 31u64).to_u32())
+        i = i + 1u64
+    }
+    let stream = db_encode_raw_symbols_inner(syms.view_of(), probs.view_of(), 5u32)
+    let lim = Limits.default()
+    let data = stream.view_of()
+    b.set_bytes_per_iter(num_syms * 4u64)
+    let last: u64 = 0u64
+    while b.step() {
+        let cur = buf_new(0u64)
+        last = match try { rans_decode_symbols_raw(data, mut cur, num_syms, 5u32, lim)? } {
+            .Ok(out) => out.len() ^ out[0].to_u64() ^ (out[out.len() - 1u64].to_u64() << 8),
+            .Err(_) => 0u64,
+        }
+    }
+    last
+}
+
+pub fn bench_rans_decode_tagged(mut b: std.perf.Bencher) -> u64 {
+    let num_tags: u64 = 4096u64
+    let nc: u64 = 3u64
+    let tag_probs = Vec.filled<u32>(16u64, 256u32)
+    let tags = Vec.with_capacity<u32>(num_tags)
+    let vals = Vec.with_capacity<u32>(num_tags * nc)
+    let i: u64 = 0u64
+    while i < num_tags {
+        let nb = ((i * 5u64 + 1u64) & 15u64).to_u32()
+        tags.push(nb)
+        let mask = if nb == 0u32 { 0u32 } else { (1u32 << nb) - 1u32 }
+        let c: u64 = 0u64
+        while c < nc {
+            vals.push(((i * 17u64 + c * 31u64 + 9u64).to_u32()) & mask)
+            c = c + 1u64
+        }
+        i = i + 1u64
+    }
+    let stream = db_encode_tagged_symbols(tags.view_of(), tag_probs.view_of(), vals.view_of(), nc)
+    let lim = Limits.default()
+    let data = stream.view_of()
+    b.set_bytes_per_iter(num_tags * nc * 4u64)
+    let last: u64 = 0u64
+    while b.step() {
+        let cur = buf_new(0u64)
+        last = match try { decode_symbols(data, mut cur, num_tags * nc, nc.to_u32(), lim)? } {
+            .Ok(out) => out.len() ^ out[0].to_u64() ^ (out[out.len() - 1u64].to_u64() << 8),
+            .Err(_) => 0u64,
+        }
+    }
+    last
+}
+
+pub fn bench_decode_sequential_quantized(mut b: std.perf.Bencher) -> u64 {
+    let stream = db_build_sequential_quantized(1024u64)
+    let data = stream.view_of()
+    let check_bytes: u64 = match try { decode_mesh_default(data)? } {
+        .Ok(m) => db_decoded_bytes(m),
+        .Err(_) => 0u64,
+    }
+    assert check_bytes > 0u64
+    b.set_bytes_per_iter(check_bytes)
+    let last: u64 = 0u64
+    while b.step() {
+        last = match try { decode_mesh_default(data)? } {
+            .Ok(m) => db_checksum_mesh(m),
+            .Err(_) => 0u64,
+        }
+    }
+    last
+}
+
+pub fn bench_decode_edgebreaker_standard(mut b: std.perf.Bencher) -> u64 {
+    let stream = db_build_edgebreaker_strip(1024u64, false)
+    let data = stream.view_of()
+    let check_bytes: u64 = match try { decode_mesh_default(data)? } {
+        .Ok(m) => db_decoded_bytes(m),
+        .Err(_) => 0u64,
+    }
+    assert check_bytes > 0u64
+    b.set_bytes_per_iter(check_bytes)
+    let last: u64 = 0u64
+    while b.step() {
+        last = match try { decode_mesh_default(data)? } {
+            .Ok(m) => db_checksum_mesh(m),
+            .Err(_) => 0u64,
+        }
+    }
+    last
+}
+
+pub fn bench_decode_edgebreaker_valence(mut b: std.perf.Bencher) -> u64 {
+    let stream = db_build_edgebreaker_strip(1024u64, true)
+    let data = stream.view_of()
+    let check_bytes: u64 = match try { decode_mesh_default(data)? } {
+        .Ok(m) => db_decoded_bytes(m),
+        .Err(_) => 0u64,
+    }
+    assert check_bytes > 0u64
+    b.set_bytes_per_iter(check_bytes)
+    let last: u64 = 0u64
+    while b.step() {
+        last = match try { decode_mesh_default(data)? } {
+            .Ok(m) => db_checksum_mesh(m),
+            .Err(_) => 0u64,
+        }
+    }
+    last
+}

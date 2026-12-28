@@ -83,12 +83,19 @@ jobs:
           path: ${{ runner.temp }}/oracle-cache
           key: draco-oracle-${{ runner.os }}-${{ steps.pins.outputs.draco_commit }}-${{ hashFiles('conformance/draco_ref/draco_oracle.cpp', 'conformance/run.py') }}
 
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
+
       - name: Run differential conformance suite
         env:
           DRACO_COMMIT: ${{ steps.pins.outputs.draco_commit }}
         run: |
           set -euo pipefail
           blood --version
+          blood pkg fetch
           python3 conformance/run.py \
             --fetch \
             --cache-dir "$RUNNER_TEMP/upstreams" \
