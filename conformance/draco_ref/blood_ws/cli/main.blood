@@ -1,0 +1,62 @@
+namespace draco_oracle_cli
+
+priv fn errln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn run() -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        errln("usage: draco_oracle_cli <in.drc> <out.bin>")
+        return 2
+    }
+    let in_p = args[0]
+    let out_p = args[1]
+    let raw = try { std.sys.Fs.read(in_p)? } catch { e => { errln("read err: ${e}"); return 1 } }
+    let mesh = try { draco.decode_mesh_default(raw.view_of())? } catch { e => { errln("decode err: ${e.message}"); return 1 } }
+
+    let total: u64 = 20 + mesh.indices.len() * 4
+    let ai: u64 = 0
+    while ai < mesh.attributes.len() {
+        let att = mesh.attributes[ai]
+        total += 28 + att.data.len()
+        ai += 1
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("DRC0")
+    out.push_u32_le(1)
+    out.push_u32_le(mesh.num_faces)
+    out.push_u32_le(mesh.num_points)
+    out.push_u32_le(mesh.attributes.len().to_u32())
+
+    let ii: u64 = 0
+    while ii < mesh.indices.len() {
+        out.push_u32_le(mesh.indices[ii])
+        ii += 1
+    }
+
+    let ak: u64 = 0
+    while ak < mesh.attributes.len() {
+        let att = mesh.attributes[ak]
+        out.push_u32_le(att.unique_id)
+        out.push_u32_le(att.att_type.to_u32())
+        out.push_u32_le(att.data_type.to_u32())
+        out.push_u32_le(att.num_components.to_u32())
+        let norm_u32: u32 = if att.normalized { 1 } else { 0 }
+        out.push_u32_le(norm_u32)
+        out.push_u32_le(att.byte_stride)
+        out.push_u32_le(att.data.len().to_u32())
+        out.push_bytes(att.data.view_of())
+        ak += 1
+    }
+
+    let buf = out.into_vec()
+    try { std.sys.Fs.write(out_p, buf)? } catch { e => { errln("write err: ${e}"); return 1 } }
+    0
+}
+
+pub fn main() {
+    let code = provide { std.sys.Host } { run() }
+    if code != 0 { assert false }
+}

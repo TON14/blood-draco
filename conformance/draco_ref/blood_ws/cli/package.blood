@@ -1,0 +1,9 @@
+Package {
+    name: "draco_oracle_cli"
+    version: "0.1.0"
+    entry: "draco_oracle_cli.main"
+    deps: [
+        Dep { name: "draco" }
+    ]
+    caps: [.Fs, .Env, .Stdio]
+}

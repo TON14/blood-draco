@@ -3,3 +3,8 @@
 *.o
 *.so
 *.a
+conformance-report.json
+__pycache__/
+*.pyc
+conformance/.cache/
+conformance/draco_ref/draco_oracle

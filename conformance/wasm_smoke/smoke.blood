@@ -1,0 +1,9 @@
+namespace draco_wasm_smoke
+
+@export("draco_wasm_smoke_decode")
+pub fn decode_smoke(data: [u8]) -> i32 {
+    match try { draco.decode_mesh_default(data)? } {
+        .Ok(mesh) => mesh.num_faces.to_i32(),
+        .Err(_) => -1,
+    }
+}

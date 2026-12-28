@@ -1,0 +1,11 @@
+Package {
+    name: "draco_wasm_smoke"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "draco" }
+    ]
+    caps: []
+    ffi: Ffi {
+        symbols: ["draco_wasm_smoke_decode"]
+    }
+}

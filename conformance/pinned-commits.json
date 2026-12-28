@@ -1,0 +1,37 @@
+{
+  "draco": {
+    "url": "https://github.com/google/draco.git",
+    "tag": "1.5.7",
+    "commit": "8786740086a9f4d83f44aa83badfbea4dce7a1b5",
+    "sparse_paths": [
+      "CMakeLists.txt",
+      "cmake",
+      "src"
+    ]
+  },
+  "glTF-Sample-Assets": {
+    "url": "https://github.com/KhronosGroup/glTF-Sample-Assets.git",
+    "commit": "6927e3f720516e33929f0361d564a2c075f4b3d2",
+    "expected_buffer_views": 370,
+    "sparse_paths": [
+      "Models/ABeautifulGame/glTF-Binary-KTX-ETC1S-Draco",
+      "Models/Avocado/glTF-Draco",
+      "Models/BarramundiFish/glTF-Draco",
+      "Models/BoomBox/glTF-Draco",
+      "Models/Box/glTF-Draco",
+      "Models/BrainStem/glTF-Draco",
+      "Models/CarConcept/glTF-KTX-BasisU-Draco",
+      "Models/CesiumMan/glTF-Draco",
+      "Models/CesiumMilkTruck/glTF-Draco",
+      "Models/Corset/glTF-Draco",
+      "Models/Duck/glTF-Draco",
+      "Models/Lantern/glTF-Draco",
+      "Models/MorphPrimitivesTest/glTF-Draco",
+      "Models/RiggedFigure/glTF-Draco",
+      "Models/RiggedSimple/glTF-Draco",
+      "Models/SunglassesKhronos/glTF-Draco",
+      "Models/VirtualCity/glTF-Draco",
+      "Models/WaterBottle/glTF-Draco"
+    ]
+  }
+}
