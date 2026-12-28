@@ -447,10 +447,10 @@ pub fn bench_rans_decode_raw(mut b: std.perf.Bencher) -> u64 {
     let last: u64 = 0u64
     while b.step() {
         let cur = buf_new(0u64)
-        last = match try { rans_decode_symbols_raw(data, mut cur, num_syms, 5u32, lim)? } {
+        last = (match try { rans_decode_symbols_raw(data, mut cur, num_syms, 5u32, lim)? } {
             .Ok(out) => out.len() ^ out[0].to_u64() ^ (out[out.len() - 1u64].to_u64() << 8),
             .Err(_) => { assert false; 0u64 },
-        }
+        }).black_box()
     }
     last
 }
@@ -486,10 +486,10 @@ pub fn bench_rans_decode_tagged(mut b: std.perf.Bencher) -> u64 {
     let last: u64 = 0u64
     while b.step() {
         let cur = buf_new(0u64)
-        last = match try { decode_symbols(data, mut cur, num_tags * nc, nc.to_u32(), lim)? } {
+        last = (match try { decode_symbols(data, mut cur, num_tags * nc, nc.to_u32(), lim)? } {
             .Ok(out) => out.len() ^ out[0].to_u64() ^ (out[out.len() - 1u64].to_u64() << 8),
             .Err(_) => { assert false; 0u64 },
-        }
+        }).black_box()
     }
     last
 }
@@ -515,10 +515,10 @@ pub fn bench_decode_sequential_quantized(mut b: std.perf.Bencher) -> u64 {
     b.set_bytes_per_iter(check_bytes)
     let last: u64 = 0u64
     while b.step() {
-        last = match try { decode_mesh_default(data)? } {
+        last = (match try { decode_mesh_default(data)? } {
             .Ok(m) => db_checksum_mesh(m),
             .Err(_) => { assert false; 0u64 },
-        }
+        }).black_box()
     }
     last
 }
@@ -538,10 +538,10 @@ pub fn bench_decode_edgebreaker_standard(mut b: std.perf.Bencher) -> u64 {
     b.set_bytes_per_iter(check_bytes)
     let last: u64 = 0u64
     while b.step() {
-        last = match try { decode_mesh_default(data)? } {
+        last = (match try { decode_mesh_default(data)? } {
             .Ok(m) => db_checksum_mesh(m),
             .Err(_) => { assert false; 0u64 },
-        }
+        }).black_box()
     }
     last
 }
@@ -561,10 +561,10 @@ pub fn bench_decode_edgebreaker_valence(mut b: std.perf.Bencher) -> u64 {
     b.set_bytes_per_iter(check_bytes)
     let last: u64 = 0u64
     while b.step() {
-        last = match try { decode_mesh_default(data)? } {
+        last = (match try { decode_mesh_default(data)? } {
             .Ok(m) => db_checksum_mesh(m),
             .Err(_) => { assert false; 0u64 },
-        }
+        }).black_box()
     }
     last
 }
