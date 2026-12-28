@@ -48,15 +48,23 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def run_with_rusage(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str, int]:
+def _is_gnu_time(time_bin: str) -> bool:
+    try:
+        res = subprocess.run([time_bin, "--version"], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return False
+    return "GNU" in (res.stdout + res.stderr)
+
+
+def run_with_rusage(cmd: list[str], cwd: Path | None = None, timeout_s: float = 300.0) -> tuple[int, str, str, int]:
     """Run cmd and return (returncode, stdout, stderr, peak_rss_kb).
 
-    Uses GNU/POSIX `/usr/bin/time -f %M` (falling back to a clean minimal
-    Python child calling wait4) so peak_rss_kb is never polluted by the parent
-    Python process's inherited Linux hiwater_rss.
+    Uses GNU `/usr/bin/time -f %M` when detected, otherwise launches a clean
+    minimal Python child calling communicate(timeout=...) + RUSAGE_CHILDREN so
+    pipes never deadlock and peak_rss_kb is never polluted by parent hiwater_rss.
     """
     time_bin = shutil.which("/usr/bin/time") or shutil.which("time")
-    if time_bin and Path(time_bin).is_file():
+    if time_bin and Path(time_bin).is_file() and _is_gnu_time(time_bin):
         with tempfile.NamedTemporaryFile(prefix="draco_rss_", delete=False) as tf:
             rss_path = Path(tf.name)
         try:
@@ -65,6 +73,7 @@ def run_with_rusage(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, 
                 cwd=cwd,
                 capture_output=True,
                 text=True,
+                timeout=timeout_s,
             )
             rss_text = rss_path.read_text(encoding="utf-8").strip() if rss_path.is_file() else ""
             peak_rss_kb = int(rss_text.splitlines()[-1]) if rss_text else 0
@@ -72,20 +81,29 @@ def run_with_rusage(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, 
         finally:
             if rss_path.exists():
                 rss_path.unlink()
+    marker = "__DRACO_RSS_KB__="
     wrapper = (
-        "import json, os, subprocess, sys; "
-        "p = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); "
-        "out, err = p.stdout.read(), p.stderr.read(); "
-        "_, st, ru = os.wait4(p.pid, 0); "
-        "sys.stderr.write('\\n__RSS_KB__=' + str(ru.ru_maxrss) + '\\n' + err); "
+        "import resource, subprocess, sys; "
+        "timeout = float(sys.argv[1]); "
+        "p = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); "
+        "out, err = p.communicate(timeout=timeout); "
+        "rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss; "
+        "rss_kb = (rss // 1024) if sys.platform == 'darwin' else rss; "
+        f"sys.stderr.write({marker!r} + str(rss_kb) + '\\n' + err); "
         "sys.stdout.write(out); "
-        "sys.exit(os.waitstatus_to_exitcode(st))"
+        "sys.exit(p.returncode)"
     )
-    proc = subprocess.run([sys.executable, "-c", wrapper, *cmd], cwd=cwd, capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", wrapper, str(timeout_s), *cmd],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s + 10.0,
+    )
     peak_rss_kb = 0
     err = proc.stderr
-    if err.startswith("\n__RSS_KB__="):
-        first, _, rest = err[len("\n__RSS_KB__="):].partition("\n")
+    if err.startswith(marker):
+        first, _, rest = err[len(marker):].partition("\n")
         peak_rss_kb = int(first)
         err = rest
     return proc.returncode, proc.stdout, err, peak_rss_kb
@@ -254,6 +272,16 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=REPO_ROOT / "bench-report.json")
     ap.add_argument("--summary", type=Path, default=None)
     args = ap.parse_args()
+    if args.warmup < 0:
+        ap.error("--warmup must be >= 0")
+    if args.iters < 1:
+        ap.error("--iters must be >= 1")
+    if args.wasm_warmup < 0:
+        ap.error("--wasm-warmup must be >= 0")
+    if args.wasm_iters < 1:
+        ap.error("--wasm-iters must be >= 1")
+    if not args.skip_wasm_v8 and shutil.which("node") is None:
+        raise RuntimeError("node is required for WASM V8 benchmark (pass --skip-wasm-v8 to skip)")
 
     repo_root = args.repo_root.resolve()
     pins = conf_run.load_pins(args.pins)
@@ -307,9 +335,11 @@ def main() -> int:
 
         blood_sha = sha256_file(blood_dump)
         cpp_sha = sha256_file(cpp_dump)
+        checksum_match = int(blood_res["checksum"]) == int(cpp_res["checksum"])
         sha_match = (
             blood_sha == cpp_sha
             and int(blood_res["decoded_bytes"]) == int(cpp_res["decoded_bytes"])
+            and checksum_match
         )
         decoded_bytes = int(blood_res["decoded_bytes"])
         blood_stats = summarize_timings(blood_res["elapsed_ns"], decoded_bytes)
@@ -378,6 +408,9 @@ def main() -> int:
             },
             "parity": {
                 "sha256_exact_match": sha_match,
+                "checksum_match": checksum_match,
+                "blood_checksum": int(blood_res["checksum"]),
+                "cpp_checksum": int(cpp_res["checksum"]),
                 "blood_sha256": blood_sha,
                 "cpp_sha256": cpp_sha,
             },
@@ -425,10 +458,11 @@ def main() -> int:
         print(md_text)
         if args.summary is not None:
             args.summary.parent.mkdir(parents=True, exist_ok=True)
-            args.summary.write_text(md_text, encoding="utf-8")
+            with args.summary.open("a", encoding="utf-8") as sf:
+                sf.write(md_text)
 
         if not sha_match:
-            print("ERROR: DRC0 SHA-256 mismatch between Blood and C++!", file=sys.stderr)
+            print("ERROR: DRC0 SHA-256 or checksum mismatch between Blood and C++!", file=sys.stderr)
             return 1
         return 0
 

@@ -260,8 +260,8 @@ priv fn rans_prepare_raw(
     budget_charge(mut budget, lut_bytes, "rANS lookup table")?
     let lut = Vec.filled<u32>(rans_precision.to_u64(), 0u32)
     // For pb == 12 (P = 4096, covers mbl <= 8 including TAGGED tags, VALENCE, and most RAW streams)
-    // with alphabet <= 256, pack (sym << 24) | ((prob - 1) << 12) | cum directly into the existing
-    // 16 KiB Vec<u32> LUT (8 + 12 + 12 = 32 bits, zero extra heap memory, 1 L1D load per symbol).
+    // with alphabet <= 256 and all probs < 4096, pack (sym << 24) | (prob << 12) | cum directly
+    // into the existing 16 KiB Vec<u32> LUT (8 + 12 + 12 = 32 bits, zero extra heap memory, 1 L1D load per symbol).
     let use_lut32_packed = pb == 12u32 && num_symbols <= 256u64
     let si: u64 = 0
     if use_lut32_packed {

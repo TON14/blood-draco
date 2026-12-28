@@ -619,7 +619,7 @@ def run_mutation_fuzz(
         "timeouts": timeouts,
         "failed": failed,
         "skipped": 0,
-        "false_accepts": 0,
+        "false_accepts": None,
         "failures": failures,
     }
 
@@ -642,9 +642,10 @@ def render_markdown_summary(report: dict) -> str:
         "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for s in report["suites"]:
+        fa = "N/A" if s["false_accepts"] is None else str(s["false_accepts"])
         lines.append(
             f"| `{s['name']}` | **{s['status']}** | {s['total']} | {s['passed']} | "
-            f"{s['failed']} | {s['skipped']} | {s['false_accepts']} |"
+            f"{s['failed']} | {s['skipped']} | {fa} |"
         )
     lines.append(
         f"| **TOTAL** | **{report['overall_status']}** | **{t['total']}** | **{t['passed']}** | "
@@ -665,7 +666,8 @@ def render_markdown_summary(report: dict) -> str:
                 "",
                 f"- `mutation_fuzz` (seed `{s['seed']}`, `{s['unique_seed_blobs']}` unique seeds): "
                 f"`ok={s['ok']}`, `clean_err={s['clean_err']}`, "
-                f"`real_crashes={s['real_crashes']}`, `timeouts={s['timeouts']}`",
+                f"`real_crashes={s['real_crashes']}`, `timeouts={s['timeouts']}` "
+                f"(`ok` validates DRC0 structural framing, not differential C++ parity; false accepts N/A)",
             ])
         for item in s.get("failures", [])[:20]:
             lines.append(f"  - FAIL `{item['name']}`: {item['reason']}")
@@ -851,7 +853,7 @@ def main() -> int:
         tot_passed = sum(int(s["passed"]) for s in suites)
         tot_failed = sum(int(s["failed"]) for s in suites)
         tot_skipped = sum(int(s["skipped"]) for s in suites)
-        tot_false_accepts = sum(int(s["false_accepts"]) for s in suites)
+        tot_false_accepts = sum(int(s["false_accepts"]) for s in suites if s["false_accepts"] is not None)
         report = {
             "repo": REPO_SLUG,
             "commit": commit,

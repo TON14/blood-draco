@@ -437,13 +437,19 @@ pub fn bench_rans_decode_raw(mut b: std.perf.Bencher) -> u64 {
     let stream = db_encode_raw_symbols_inner(syms.view_of(), probs.view_of(), 5u32)
     let lim = Limits.default()
     let data = stream.view_of()
+    let check_cur = buf_new(0u64)
+    let check_ok = match try { rans_decode_symbols_raw(data, mut check_cur, num_syms, 5u32, lim)? } {
+        .Ok(out) => out.len() == num_syms && check_cur.pos == data.len(),
+        .Err(_) => false,
+    }
+    assert check_ok
     b.set_bytes_per_iter(num_syms * 4u64)
     let last: u64 = 0u64
     while b.step() {
         let cur = buf_new(0u64)
         last = match try { rans_decode_symbols_raw(data, mut cur, num_syms, 5u32, lim)? } {
             .Ok(out) => out.len() ^ out[0].to_u64() ^ (out[out.len() - 1u64].to_u64() << 8),
-            .Err(_) => 0u64,
+            .Err(_) => { assert false; 0u64 },
         }
     }
     last
@@ -470,13 +476,19 @@ pub fn bench_rans_decode_tagged(mut b: std.perf.Bencher) -> u64 {
     let stream = db_encode_tagged_symbols(tags.view_of(), tag_probs.view_of(), vals.view_of(), nc)
     let lim = Limits.default()
     let data = stream.view_of()
+    let check_cur = buf_new(0u64)
+    let check_ok = match try { decode_symbols(data, mut check_cur, num_tags * nc, nc.to_u32(), lim)? } {
+        .Ok(out) => out.len() == num_tags * nc && check_cur.pos == data.len(),
+        .Err(_) => false,
+    }
+    assert check_ok
     b.set_bytes_per_iter(num_tags * nc * 4u64)
     let last: u64 = 0u64
     while b.step() {
         let cur = buf_new(0u64)
         last = match try { decode_symbols(data, mut cur, num_tags * nc, nc.to_u32(), lim)? } {
             .Ok(out) => out.len() ^ out[0].to_u64() ^ (out[out.len() - 1u64].to_u64() << 8),
-            .Err(_) => 0u64,
+            .Err(_) => { assert false; 0u64 },
         }
     }
     last
@@ -486,7 +498,17 @@ pub fn bench_decode_sequential_quantized(mut b: std.perf.Bencher) -> u64 {
     let stream = db_build_sequential_quantized(1024u64)
     let data = stream.view_of()
     let check_bytes: u64 = match try { decode_mesh_default(data)? } {
-        .Ok(m) => db_decoded_bytes(m),
+        .Ok(m) => {
+            assert m.num_faces == 1024u32
+            assert m.num_points == 1026u32
+            assert m.indices.len() == 3072u64
+            let k: u64 = 0u64
+            while k < 3072u64 {
+                assert m.indices[k] == (k / 3u64 + k % 3u64).to_u32()
+                k = k + 1u64
+            }
+            db_decoded_bytes(m)
+        },
         .Err(_) => 0u64,
     }
     assert check_bytes > 0u64
@@ -495,7 +517,7 @@ pub fn bench_decode_sequential_quantized(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         last = match try { decode_mesh_default(data)? } {
             .Ok(m) => db_checksum_mesh(m),
-            .Err(_) => 0u64,
+            .Err(_) => { assert false; 0u64 },
         }
     }
     last
@@ -505,7 +527,11 @@ pub fn bench_decode_edgebreaker_standard(mut b: std.perf.Bencher) -> u64 {
     let stream = db_build_edgebreaker_strip(1024u64, false)
     let data = stream.view_of()
     let check_bytes: u64 = match try { decode_mesh_default(data)? } {
-        .Ok(m) => db_decoded_bytes(m),
+        .Ok(m) => {
+            assert m.num_faces == 1024u32
+            assert m.num_points == 1026u32
+            db_decoded_bytes(m)
+        },
         .Err(_) => 0u64,
     }
     assert check_bytes > 0u64
@@ -514,7 +540,7 @@ pub fn bench_decode_edgebreaker_standard(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         last = match try { decode_mesh_default(data)? } {
             .Ok(m) => db_checksum_mesh(m),
-            .Err(_) => 0u64,
+            .Err(_) => { assert false; 0u64 },
         }
     }
     last
@@ -524,7 +550,11 @@ pub fn bench_decode_edgebreaker_valence(mut b: std.perf.Bencher) -> u64 {
     let stream = db_build_edgebreaker_strip(1024u64, true)
     let data = stream.view_of()
     let check_bytes: u64 = match try { decode_mesh_default(data)? } {
-        .Ok(m) => db_decoded_bytes(m),
+        .Ok(m) => {
+            assert m.num_faces == 1024u32
+            assert m.num_points == 1026u32
+            db_decoded_bytes(m)
+        },
         .Err(_) => 0u64,
     }
     assert check_bytes > 0u64
@@ -533,7 +563,7 @@ pub fn bench_decode_edgebreaker_valence(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         last = match try { decode_mesh_default(data)? } {
             .Ok(m) => db_checksum_mesh(m),
-            .Err(_) => 0u64,
+            .Err(_) => { assert false; 0u64 },
         }
     }
     last

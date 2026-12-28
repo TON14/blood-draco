@@ -10,6 +10,14 @@ if (!wasmPath || !bundlePath) {
 }
 const warmup = Number(warmupArg);
 const iters = Number(itersArg);
+if (!Number.isInteger(warmup) || warmup < 0) {
+  console.error(`invalid warmup count: ${warmupArg} (expected integer >= 0)`);
+  process.exit(2);
+}
+if (!Number.isInteger(iters) || iters < 1) {
+  console.error(`invalid iters count: ${itersArg} (expected integer >= 1)`);
+  process.exit(2);
+}
 
 const wasmBytes = fs.readFileSync(wasmPath);
 const module = await WebAssembly.compile(wasmBytes);
@@ -78,7 +86,7 @@ function runPass() {
   return total;
 }
 
-let expected = 0n;
+let expected = null;
 for (let w = 0; w < warmup; w++) {
   expected = runPass();
 }
@@ -88,7 +96,9 @@ for (let t = 0; t < iters; t++) {
   const t0 = process.hrtime.bigint();
   const got = runPass();
   const t1 = process.hrtime.bigint();
-  if (got !== expected) {
+  if (expected === null) {
+    expected = got;
+  } else if (got !== expected) {
     console.error(`decoded bytes mismatch: ${got} !== ${expected}`);
     process.exit(1);
   }

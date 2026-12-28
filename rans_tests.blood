@@ -593,4 +593,31 @@ test "draco decode_symbols TAGGED round-trip and crafted rejections" {
         Error { message } => message,
     }
     assert nz_msg.contains("working memory limit exceeded")
+
+    // Exercise use_lut32_packed = false fallbacks at pb == 12 (mbl=5):
+    // (a) single-symbol alphabet where prob == 4096 (does not fit in 12-bit prob field).
+    let single_enc = t_encode_rans_symbols_raw([0u32, 0, 0, 0], [4096u32], 5u32)
+    let bs = buf_new(0)
+    let dec_single = rans_decode_symbols_raw(single_enc, mut bs, 4u64, 5u32, lim)?
+    assert bs.pos == single_enc.len()
+    assert dec_single.len() == 4
+    for v in dec_single {
+        assert v == 0u32
+    }
+
+    // (b) alphabet size 257 > 256 at pb == 12 (does not fit in 8-bit sym field).
+    let probs257 = Vec.filled<u32>(257u64, 0u32)
+    probs257[0] = 2048u32
+    probs257[256] = 2048u32
+    let syms257 = [256u32, 0, 256, 256, 0, 256]
+    let enc257 = t_encode_rans_symbols_raw(syms257, probs257, 5u32)
+    let b257 = buf_new(0)
+    let dec257 = rans_decode_symbols_raw(enc257, mut b257, syms257.len(), 5u32, lim)?
+    assert b257.pos == enc257.len()
+    assert dec257.len() == syms257.len()
+    let k257: u64 = 0
+    while k257 < syms257.len() {
+        assert dec257[k257] == syms257[k257]
+        k257 = k257 + 1
+    }
 }

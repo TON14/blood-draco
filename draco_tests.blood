@@ -831,7 +831,23 @@ test "draco split connectivity and attributes APIs plus color and texcoord" {
     let m_ct = decode_mesh_default(ct_mesh)?
     assert m_ct.attributes.len() == 2
     assert m_ct.attributes[0].att_type == ATT_TYPE_COLOR
+    assert m_ct.attributes[0].byte_stride == 4u32
+    assert m_ct.attributes[0].data.len() == 12
+    let col = m_ct.attributes[0].data.view_of()
+    let ci: u64 = 0
+    while ci < 12 {
+        assert col[ci] == ((ci % 4) + 1).to_u8()
+        ci = ci + 1
+    }
     assert m_ct.attributes[1].att_type == ATT_TYPE_TEX_COORD
+    assert m_ct.attributes[1].byte_stride == 4u32
+    assert m_ct.attributes[1].data.len() == 12
+    let uv = m_ct.attributes[1].data.view_of()
+    let ui: u64 = 0
+    while ui < 6 {
+        assert std.bytes.load_u16_le(uv, ui * 2) == ui.to_u16()
+        ui = ui + 1
+    }
 }
 
 test "draco unsupported wire constants rejected cleanly" {
