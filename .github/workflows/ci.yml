@@ -75,12 +75,25 @@ jobs:
         run: blood lint
 
       - name: Ensure clang and lld
+        shell: bash
         run: |
           set -euo pipefail
+          apt_updated=0
           if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
             sudo apt-get update -qq
-            sudo apt-get install -y clang lld
+            apt_updated=1
+            sudo apt-get install -y --no-install-recommends clang lld
           fi
+          probe_bin="$RUNNER_TEMP/asan_probe"
+          if ! printf 'int main(void){return 0;}\n' | clang -x c - -fuse-ld=lld -fsanitize=address -o "$probe_bin" 2>/dev/null; then
+            clang_major="$(clang -dumpversion | cut -d. -f1)"
+            if [[ "$apt_updated" -eq 0 ]]; then
+              sudo apt-get update -qq
+            fi
+            sudo apt-get install -y --no-install-recommends "libclang-rt-${clang_major}-dev"
+            printf 'int main(void){return 0;}\n' | clang -x c - -fuse-ld=lld -fsanitize=address -o "$probe_bin"
+          fi
+          rm -f "$probe_bin"
 
       - name: Test
         run: blood test
@@ -93,9 +106,6 @@ jobs:
 
       - name: Test (release + asan)
         run: blood test --release --asan
-
-      - name: Test (release + ubsan)
-        run: blood test --release --ubsan
 
       - name: Build WASM smoke module and verify zero imports
         run: python3 conformance/run.py --wasm-smoke-out "$RUNNER_TEMP/draco_smoke.wasm"

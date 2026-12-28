@@ -258,6 +258,9 @@ test "verify property rANS bit decoder round-trip" {
 }
 
 test "verify breaks mutation checks reject broken zigzag and rANS bit mutants" {
+    // zigzag_mut exercises the prop_zigzag_bijection oracle predicate directly against a broken
+    // odd-value mapping; rans_mut exercises the real rans_bit_start/rans_bit_next decoder on a
+    // corrupted prob_zero header (catching both bit mismatch and stream truncation).
     let zigzag_mut = verify.check(verify.TrialOptions { seed: 707u64, trials: 100u64, name: "draco_zigzag_mutant" }) { mut t =>
         let s = t.draw<u32>()
         let broken: i32 = if (s & 1u32) != 0u32 { -((s >> 1).to_i32()) } else { (s >> 1).to_i32() }

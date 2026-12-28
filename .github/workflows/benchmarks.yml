@@ -95,12 +95,20 @@ jobs:
           path: ${{ runner.temp }}/draco-build
           key: draco-build-${{ runner.os }}-${{ steps.pins.outputs.draco_commit }}-o3-no-fma
 
+      - name: Ensure clang and lld
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+
       - name: Run benchmark suite (blood-bench-v1)
         run: |
           set -euo pipefail
           blood --version
           blood pkg fetch
-          blood bench --samples 15
           python3 bench/run.py \
             --fetch \
             --cache-dir "$RUNNER_TEMP/upstreams" \
@@ -109,17 +117,23 @@ jobs:
             --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload benchmark report
-        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bench-report
           path: bench-report.json
-          if-no-files-found: warn
+          if-no-files-found: error
+
+      - name: Run Blood microbenchmarks
+        run: blood bench --samples 15
 
   attach-report:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: bench
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: "release-attach-${{ github.ref }}"
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -133,3 +147,4 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: bench-report.json
+          fail_on_unmatched_files: true
