@@ -66,13 +66,22 @@ jobs:
           key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
 
       - name: Fetch locked test dependencies
-        run: blood pkg fetch
+        run: blood pkg fetch --frozen
 
       - name: Type-check
         run: blood check
 
       - name: Lint
-        run: blood lint
+        run: |
+          set -euo pipefail
+          blood lint
+          # Explicit bench_* roots keep dead-code checks strict on both library and benchmark helpers.
+          blood lint --dead \
+            --entry draco.bench_rans_decode_raw \
+            --entry draco.bench_rans_decode_tagged \
+            --entry draco.bench_decode_sequential_quantized \
+            --entry draco.bench_decode_edgebreaker_standard \
+            --entry draco.bench_decode_edgebreaker_valence
 
       - name: Ensure clang and lld
         shell: bash

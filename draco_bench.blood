@@ -409,7 +409,7 @@ priv fn db_checksum_mesh(mesh: Mesh) -> u64 {
     }
     for att in mesh.attributes {
         let dlen = att.data.len()
-        h = h.wrapping_mul(1099511628211u64) ^ dlen
+        h = h.wrapping_mul(std.hash.FNV_PRIME) ^ dlen
         if dlen > 0u64 {
             h = h ^ att.data[0].to_u64() ^ (att.data[dlen - 1u64].to_u64() << 4)
         }

@@ -365,6 +365,14 @@ def copy_live_draco_sources(repo_root: Path, dest_dir: Path) -> None:
         return ignored
 
     shutil.copytree(repo_root, dest_dir, ignore=_ignore)
+    pkg_manifest = dest_dir / "package.blood"
+    if pkg_manifest.is_file():
+        # `toolchain` is root-only in Blood manifests; strip it when staging as a workspace member.
+        text = pkg_manifest.read_text(encoding="utf-8")
+        pkg_manifest.write_text(
+            re.sub(r'(?m)^[ \t]*toolchain[ \t]*:[ \t]*"[^"]*"[ \t]*,?[ \t]*\r?\n?', "", text),
+            encoding="utf-8",
+        )
 
 
 def prepare_temp_workspace_lock(repo_root: Path, ws_dir: Path, blood_bin: str) -> None:
