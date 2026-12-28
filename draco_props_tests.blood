@@ -206,16 +206,39 @@ test "verify property varint u32 and u64 round-trip" {
     }
 }
 
+priv fn prop_zigzag_bijection(s: u32, signed: i32) -> bool {
+    let back: u32 = if signed >= 0i32 {
+        (signed.to_u32() << 1)
+    } else {
+        (((-(signed + 1i32)).to_u32()) << 1) | 1u32
+    }
+    back == s
+}
+
+priv fn prop_rans_bit_roundtrip(enc: [u8], bits: [u32]) -> bool {
+    let cur = buf_new(0u64)
+    match try { rans_bit_start(enc, mut cur)? } {
+        .Err(_) => false,
+        .Ok(d) => {
+            let dec = d
+            let ok = cur.pos == enc.len()
+            let k: u64 = 0u64
+            while ok && k < bits.len() {
+                ok = match try { rans_bit_next(enc, mut dec)? } {
+                    .Ok(got) => got == bits[k],
+                    .Err(_) => false,
+                }
+                k = k + 1u64
+            }
+            ok
+        },
+    }
+}
+
 test "verify property zigzag sym_to_i32 bijection" {
     verify.property(verify.TrialOptions { seed: 202u64, trials: 300u64, name: "draco_zigzag" }) { mut t =>
         let s = t.draw<u32>()
-        let signed = sym_to_i32(s)
-        let back: u32 = if signed >= 0i32 {
-            (signed.to_u32() << 1)
-        } else {
-            (((-(signed + 1i32)).to_u32()) << 1) | 1u32
-        }
-        back == s
+        prop_zigzag_bijection(s, sym_to_i32(s))
     }
 }
 
@@ -230,24 +253,33 @@ test "verify property rANS bit decoder round-trip" {
             i = i + 1u64
         }
         let enc = pt_encode_rans_bits(bits.view_of(), p0)
-        let cur = buf_new(0u64)
-        match try { rans_bit_start(enc.view_of(), mut cur)? } {
-            .Err(_) => false,
-            .Ok(d) => {
-                let dec = d
-                let ok = cur.pos == enc.len()
-                let k: u64 = 0u64
-                while ok && k < n {
-                    ok = match try { rans_bit_next(enc.view_of(), mut dec)? } {
-                        .Ok(got) => got == bits[k],
-                        .Err(_) => false,
-                    }
-                    k = k + 1u64
-                }
-                ok
-            },
-        }
+        prop_rans_bit_roundtrip(enc.view_of(), bits.view_of())
     }
+}
+
+test "verify breaks mutation checks reject broken zigzag and rANS bit mutants" {
+    let zigzag_mut = verify.check(verify.TrialOptions { seed: 707u64, trials: 100u64, name: "draco_zigzag_mutant" }) { mut t =>
+        let s = t.draw<u32>()
+        let broken: i32 = if (s & 1u32) != 0u32 { -((s >> 1).to_i32()) } else { (s >> 1).to_i32() }
+        prop_zigzag_bijection(s, broken)
+    }
+    let rans_mut = verify.check(verify.TrialOptions { seed: 808u64, trials: 100u64, name: "draco_rans_bit_mutant" }) { mut t =>
+        let p0 = t.uint_span(1u64, 255u64).to_u8()
+        let n = t.uint_span(1u64, 64u64)
+        let bits = Vec.with_capacity<u32>(n)
+        let i: u64 = 0u64
+        while i < n {
+            bits.push(if t.bool() { 1u32 } else { 0u32 })
+            i = i + 1u64
+        }
+        let enc = pt_encode_rans_bits(bits.view_of(), p0)
+        enc[0] = if p0 < 255u8 { p0 + 1u8 } else { p0 - 1u8 }
+        prop_rans_bit_roundtrip(enc.view_of(), bits.view_of())
+    }
+    let checks = Vec.new<verify.BreakVerdict>()
+    checks.push(verify.breaks("zigzag_missing_minus_one", zigzag_mut, op: .Some("property"), kind: .Some(.Custom("falsified"))))
+    checks.push(verify.breaks("rans_bit_prob_off_by_one", rans_mut, op: .Some("property"), kind: .Some(.Custom("falsified"))))
+    verify.assert_all_break(checks)
 }
 
 test "verify property rANS raw symbol decoder round-trip" {
