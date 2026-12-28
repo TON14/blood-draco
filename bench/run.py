@@ -53,7 +53,7 @@ def _is_gnu_time(time_bin: str) -> bool:
         res = subprocess.run([time_bin, "--version"], capture_output=True, text=True, timeout=5)
     except Exception:
         return False
-    return "GNU" in (res.stdout + res.stderr)
+    return res.returncode == 0 and "GNU" in (res.stdout + res.stderr)
 
 
 def run_with_rusage(cmd: list[str], cwd: Path | None = None, timeout_s: float = 300.0) -> tuple[int, str, str, int]:
@@ -61,7 +61,8 @@ def run_with_rusage(cmd: list[str], cwd: Path | None = None, timeout_s: float = 
 
     Uses GNU `/usr/bin/time -f %M` when detected, otherwise launches a clean
     minimal Python child calling communicate(timeout=...) + RUSAGE_CHILDREN so
-    pipes never deadlock and peak_rss_kb is never polluted by parent hiwater_rss.
+    pipes never deadlock, timeouts kill the child and raise TimeoutExpired, and
+    peak_rss_kb is never polluted by parent hiwater_rss.
     """
     time_bin = shutil.which("/usr/bin/time") or shutil.which("time")
     if time_bin and Path(time_bin).is_file() and _is_gnu_time(time_bin):
@@ -76,22 +77,37 @@ def run_with_rusage(cmd: list[str], cwd: Path | None = None, timeout_s: float = 
                 timeout=timeout_s,
             )
             rss_text = rss_path.read_text(encoding="utf-8").strip() if rss_path.is_file() else ""
-            peak_rss_kb = int(rss_text.splitlines()[-1]) if rss_text else 0
+            peak_rss_kb = 0
+            if rss_text:
+                last_line = rss_text.splitlines()[-1].strip()
+                try:
+                    peak_rss_kb = int(last_line)
+                except ValueError as exc:
+                    if proc.returncode == 0:
+                        raise RuntimeError(f"malformed GNU time RSS output: {last_line!r}") from exc
             return proc.returncode, proc.stdout, proc.stderr, peak_rss_kb
         finally:
             if rss_path.exists():
                 rss_path.unlink()
-    marker = "__DRACO_RSS_KB__="
+    rss_marker = "__DRACO_RSS_KB__="
+    timeout_marker = "__DRACO_TIMEOUT__="
     wrapper = (
-        "import resource, subprocess, sys; "
-        "timeout = float(sys.argv[1]); "
-        "p = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True); "
-        "out, err = p.communicate(timeout=timeout); "
-        "rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss; "
-        "rss_kb = (rss // 1024) if sys.platform == 'darwin' else rss; "
-        f"sys.stderr.write({marker!r} + str(rss_kb) + '\\n' + err); "
-        "sys.stdout.write(out); "
-        "sys.exit(p.returncode)"
+        "import resource, subprocess, sys\n"
+        "timeout = float(sys.argv[1])\n"
+        "p = subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)\n"
+        "try:\n"
+        "    out, err = p.communicate(timeout=timeout)\n"
+        "except subprocess.TimeoutExpired:\n"
+        "    p.kill()\n"
+        "    out, err = p.communicate()\n"
+        f"    sys.stderr.write({timeout_marker!r} + str(p.pid) + '\\n' + (err or ''))\n"
+        "    sys.stdout.write(out or '')\n"
+        "    sys.exit(124)\n"
+        "rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss\n"
+        "rss_kb = (rss // 1024) if sys.platform == 'darwin' else rss\n"
+        f"sys.stderr.write({rss_marker!r} + str(rss_kb) + '\\n' + err)\n"
+        "sys.stdout.write(out)\n"
+        "sys.exit(p.returncode)\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", wrapper, str(timeout_s), *cmd],
@@ -100,11 +116,18 @@ def run_with_rusage(cmd: list[str], cwd: Path | None = None, timeout_s: float = 
         text=True,
         timeout=timeout_s + 10.0,
     )
-    peak_rss_kb = 0
     err = proc.stderr
-    if err.startswith(marker):
-        first, _, rest = err[len(marker):].partition("\n")
-        peak_rss_kb = int(first)
+    if err.startswith(timeout_marker):
+        _, _, rest = err.partition("\n")
+        raise subprocess.TimeoutExpired(cmd, timeout_s, output=proc.stdout, stderr=rest)
+    peak_rss_kb = 0
+    if err.startswith(rss_marker):
+        first, _, rest = err[len(rss_marker):].partition("\n")
+        try:
+            peak_rss_kb = int(first)
+        except ValueError as exc:
+            if proc.returncode == 0:
+                raise RuntimeError(f"malformed fallback RSS output: {first!r}") from exc
         err = rest
     return proc.returncode, proc.stdout, err, peak_rss_kb
 
@@ -436,7 +459,7 @@ def main() -> int:
             "",
             f"- Commit: `{commit}` | Toolchain: `{blood_version}` | C++: `{cxx_ver}`",
             f"- Corpus: **{corpus_meta['models_count']}** models, **{corpus_meta['unique_blobs']}** unique `.drc` blobs, **{decoded_bytes:,}** decoded DRC0 bytes",
-            f"- SHA-256 parity: **{'EXACT MATCH' if sha_match else 'MISMATCH'}** (`{blood_sha[:16]}...`)",
+            f"- SHA-256 + bytes + checksum parity: **{'EXACT MATCH' if sha_match else 'MISMATCH'}** (`{blood_sha[:16]}...`)",
             "",
             "| Runtime | Median ms | MB/s (dec) | MiB/s | Peak RSS (KiB) |",
             "| --- | ---: | ---: | ---: | ---: |",

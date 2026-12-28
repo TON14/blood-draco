@@ -8,16 +8,17 @@ if (!wasmPath || !bundlePath) {
   console.error("usage: run_wasm_bench.mjs <module.wasm> <bundle.drcb> <warmup> <iters>");
   process.exit(2);
 }
-const warmup = Number(warmupArg);
-const iters = Number(itersArg);
-if (!Number.isInteger(warmup) || warmup < 0) {
-  console.error(`invalid warmup count: ${warmupArg} (expected integer >= 0)`);
+const isNonNegIntStr = (s) => /^\d+$/.test(s);
+if (!isNonNegIntStr(warmupArg)) {
+  console.error(`invalid warmup count: ${warmupArg} (expected non-negative integer)`);
   process.exit(2);
 }
-if (!Number.isInteger(iters) || iters < 1) {
+if (!isNonNegIntStr(itersArg) || Number(itersArg) < 1) {
   console.error(`invalid iters count: ${itersArg} (expected integer >= 1)`);
   process.exit(2);
 }
+const warmup = Number(warmupArg);
+const iters = Number(itersArg);
 
 const wasmBytes = fs.readFileSync(wasmPath);
 const module = await WebAssembly.compile(wasmBytes);
